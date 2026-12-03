@@ -119,7 +119,7 @@ public partial class PowerPointHandler
         if (hasMathFormulas)
         {
             // CONSISTENCY(katex-mirror): mirror-first with CDN fallback chain — see Core/KatexAssets.
-            sb.AppendLine(Core.KatexAssets.HeadTags("document.querySelectorAll('.katex-formula').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666'})"));
+            sb.AppendLine(Core.KatexAssets.HeadTags("document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){if(el.querySelector('math')){el.classList.add('katex-rendered');return;}el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666'})"));
         }
         // Three.js for 3D model rendering (graceful degradation: shows placeholder when offline).
         // CONSISTENCY(katex-mirror): mirror-first importmap; CDN fallback lives at the
@@ -240,6 +240,7 @@ public partial class PowerPointHandler
     var _katexRetries = 0;
     function fallbackKatex() {
         document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el) {
+            if (el.querySelector('math')) { el.classList.add('katex-rendered'); return; }
             el.textContent = el.dataset.formula;
             el.style.fontFamily = 'monospace';
             el.style.color = '#666';
@@ -249,6 +250,10 @@ public partial class PowerPointHandler
     function renderKatex() {
         var pending = document.querySelectorAll('.katex-formula:not(.katex-rendered)');
         if (pending.length === 0) return;
+        if (location.hash === '#screenshot') {
+            pending.forEach(function(el) { if (el.querySelector('math')) el.classList.add('katex-rendered'); });
+            return;
+        }
         if (typeof katex === 'undefined') {
             // Lazy-load on first demand — handles watch mode where the initial
             // doc had no formulas (KaTeX tags omitted from head), then a

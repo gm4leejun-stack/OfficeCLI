@@ -32,14 +32,10 @@ internal static class HtmlScreenshot
         var url = new Uri(Path.GetFullPath(htmlPath)).AbsoluteUri + "#screenshot";
         var bin = FindChrome();
         if (bin == null) return null;
-        var args = new List<string>
-        {
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--virtual-time-budget=15000",
-            "--timeout=20000",  // wall-clock backstop: a stalled resource is not rescued by virtual time (issue #181)
-        };
+        var profileDir = CreateTempChromeProfile();
+        var args = BuildChromeBaseArgs(profileDir);
+        args.Add("--virtual-time-budget=15000");
+        args.Add("--timeout=20000");  // wall-clock backstop: a stalled resource is not rescued by virtual time (issue #181)
         if (extraArgs != null) args.AddRange(extraArgs);
         args.Add("--dump-dom");
         args.Add(url);
@@ -60,12 +56,19 @@ internal static class HtmlScreenshot
             OrphanReaper.Arm();
             using var p = Process.Start(psi);
             if (p == null) return null;
-            var stdout = p.StandardOutput.ReadToEnd();
+            // Drain BOTH streams asynchronously before WaitForExit so:
+            //  1) noisy stderr never deadlocks the 64KB OS pipe buffer, and
+            //  2) WaitForExit(timeoutMs) is actually enforced instead of blocking
+            //     indefinitely inside synchronous ReadToEnd() when a macOS
+            //     grandchild (GoogleUpdater / crashpad) inherits stdout/stderr.
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
             if (!p.WaitForExit(timeoutMs)) { try { p.Kill(true); } catch { } OrphanReaper.Reap(); return null; }
             OrphanReaper.Reap();
-            return stdout;
+            return outTask.Wait(2000) ? outTask.Result : null;
         }
         catch { return null; }
+        finally { CleanupTempChromeProfile(profileDir); }
     }
 
     /// <summary>True when a chrome-family browser (Chrome/Chromium/Edge) is available.</summary>
@@ -86,22 +89,25 @@ internal static class HtmlScreenshot
         var outDir = Path.GetDirectoryName(outPath);
         if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
         var url = new Uri(Path.GetFullPath(htmlPath)).AbsoluteUri + "#screenshot";
-        var args = new[]
+        var profileDir = CreateTempChromeProfile();
+        try
         {
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--hide-scrollbars",
-            $"--force-device-scale-factor={scale}",
-            $"--window-size={w},{h}",
-            "--virtual-time-budget=15000",
-            "--timeout=20000",  // wall-clock backstop: a stalled resource is not rescued by virtual time (issue #181)
-            "--default-background-color=00000000",
-            $"--screenshot={outPath}",
-            url,
-        };
-        var (ok, _) = RunBinary(bin, args);
-        return ok && File.Exists(outPath) && new FileInfo(outPath).Length > 0;
+            var args = BuildChromeBaseArgs(profileDir);
+            args.AddRange(new[]
+            {
+                "--hide-scrollbars",
+                $"--force-device-scale-factor={scale}",
+                $"--window-size={w},{h}",
+                "--virtual-time-budget=15000",
+                "--timeout=20000",  // wall-clock backstop: a stalled resource is not rescued by virtual time (issue #181)
+                "--default-background-color=00000000",
+                $"--screenshot={outPath}",
+                url,
+            });
+            var (ok, _) = RunBinary(bin, args.ToArray(), timeoutMs);
+            return ok && File.Exists(outPath) && new FileInfo(outPath).Length > 0;
+        }
+        finally { CleanupTempChromeProfile(profileDir); }
     }
 
     public static PaginationResult? GetPaginationFromDom(string htmlPath, int timeoutMs = 60000)
@@ -395,29 +401,63 @@ internal static class HtmlScreenshot
     {
         var bin = FindChrome();
         if (bin == null) return (false, null);
-        var args = new[]
+        var profileDir = CreateTempChromeProfile();
+        try
         {
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--hide-scrollbars",
-            $"--window-size={w},{h}",
-            // Without these caps, new-headless --screenshot waits for the
-            // page's external resources (CDN fonts / KaTeX css+js) to settle;
-            // a slow or stalled request makes it sit until RunBinary's
-            // 2-minute kill — per page, which reads as a hang on headless
-            // Linux (issue #181). The virtual-time budget lets async JS
-            // (KaTeX, mermaid) finish and bounds slow-but-completing loads;
-            // --timeout is the wall-clock backstop for a STALLED request
-            // (connection accepted, never answered), which virtual time
-            // does NOT rescue — verified against a never-responding server.
-            "--virtual-time-budget=15000",
-            "--timeout=20000",
-            $"--screenshot={outPath}",
-            url,
-        };
-        return RunBinary(bin, args);
+            var args = BuildChromeBaseArgs(profileDir);
+            args.AddRange(new[]
+            {
+                "--hide-scrollbars",
+                $"--window-size={w},{h}",
+                // Without these caps, new-headless --screenshot waits for the
+                // page's external resources (CDN fonts / KaTeX css+js) to settle;
+                // a slow or stalled request makes it sit until RunBinary's
+                // kill — per page, which reads as a hang on headless Linux
+                // (issue #181). The virtual-time budget lets async JS
+                // (KaTeX, mermaid) finish and bounds slow-but-completing loads;
+                // --timeout is the wall-clock backstop for a STALLED request
+                // (connection accepted, never answered), which virtual time
+                // does NOT rescue — verified against a never-responding server.
+                "--virtual-time-budget=15000",
+                "--timeout=20000",
+                $"--screenshot={outPath}",
+                url,
+            });
+            return RunBinary(bin, args.ToArray());
+        }
+        finally { CleanupTempChromeProfile(profileDir); }
     }
+
+    private static string CreateTempChromeProfile()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"officecli_chrome_{Guid.NewGuid():N}");
+        try { Directory.CreateDirectory(dir); } catch { /* ignore */ }
+        return dir;
+    }
+
+    private static void CleanupTempChromeProfile(string dir)
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { /* ignore */ }
+    }
+
+    private static List<string> BuildChromeBaseArgs(string profileDir) =>
+    [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+        "--metrics-recording-only",
+        "--mute-audio",
+        $"--user-data-dir={profileDir}",
+    ];
 
     private static string? FindChrome()
     {
@@ -552,6 +592,7 @@ internal static class HtmlScreenshot
         if (bin == null) return (false, null);
         outPath = Path.GetFullPath(outPath);
         var url = new Uri(Path.GetFullPath(htmlPath)).AbsoluteUri + "#screenshot";
+        var profileDir = CreateTempChromeProfile();
         try
         {
             var psi = new ProcessStartInfo
@@ -565,11 +606,9 @@ internal static class HtmlScreenshot
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
-            foreach (var a in new[]
+            var args = BuildChromeBaseArgs(profileDir);
+            args.AddRange(new[]
             {
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
                 "--hide-scrollbars",
                 "--enable-logging=stderr",
                 "--v=0",
@@ -579,7 +618,8 @@ internal static class HtmlScreenshot
                 "--timeout=20000",
                 $"--screenshot={outPath}",
                 url,
-            }) psi.ArgumentList.Add(a);
+            });
+            foreach (var a in args) psi.ArgumentList.Add(a);
             OrphanReaper.Arm();
             using var p = Process.Start(psi);
             if (p == null) return (false, null);
@@ -592,9 +632,11 @@ internal static class HtmlScreenshot
                 return (false, null);
             }
             OrphanReaper.Reap();
-            return (p.ExitCode == 0, errTask.GetAwaiter().GetResult());
+            var stderr = errTask.Wait(2000) ? errTask.Result : null;
+            return (p.ExitCode == 0, stderr);
         }
         catch { return (false, null); }
+        finally { CleanupTempChromeProfile(profileDir); }
     }
 
     /// <summary>
@@ -648,7 +690,7 @@ internal static class HtmlScreenshot
         }
     }
 
-    private static (bool, string?) RunBinary(string bin, string[] args)
+    private static (bool, string?) RunBinary(string bin, string[] args, int timeoutMs = 120_000)
     {
         try
         {
@@ -667,18 +709,24 @@ internal static class HtmlScreenshot
             OrphanReaper.Arm();
             using var p = Process.Start(psi);
             if (p == null) return (false, "process did not start");
-            if (!p.WaitForExit(120_000))
+            // Drain both pipes asynchronously before WaitForExit so verbose
+            // browser stderr never deadlocks the 64KB OS pipe buffer, and bound
+            // the post-exit read so a detached grandchild holding stderr open
+            // cannot stall the caller.
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(timeoutMs))
             {
                 try { p.Kill(true); } catch { /* ignore */ }
                 OrphanReaper.Reap();
-                return (false, "timeout after 120s");
+                return (false, $"timeout after {timeoutMs / 1000}s");
             }
             OrphanReaper.Reap();
             if (p.ExitCode != 0)
             {
-                var stderr = p.StandardError.ReadToEnd();
-                var lastLine = stderr.Trim().Split('\n').LastOrDefault() ?? $"exit {p.ExitCode}";
-                return (false, lastLine);
+                var stderr = errTask.Wait(2000) ? errTask.Result : "";
+                var lastLine = stderr.Trim().Split('\n').LastOrDefault();
+                return (false, string.IsNullOrEmpty(lastLine) ? $"exit {p.ExitCode}" : lastLine);
             }
             return (true, null);
         }

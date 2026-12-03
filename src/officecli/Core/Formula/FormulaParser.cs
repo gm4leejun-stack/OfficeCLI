@@ -946,6 +946,310 @@ internal static class FormulaParser
     }
 
     /// <summary>
+    /// Convert an OMML element (<c>&lt;m:oMath&gt;</c> or <c>&lt;m:oMathPara&gt;</c>)
+    /// directly to native HTML5 MathML Core (<c>&lt;math&gt;…&lt;/math&gt;</c>).
+    /// Renders natively in Chromium, Firefox, and Safari with zero network or JS
+    /// dependency, so HTML previews and headless screenshots never degrade to raw
+    /// monospace TeX strings when offline or when a CDN is unreachable.
+    /// </summary>
+    public static string ToMathMl(OpenXmlElement element, bool displayMode = false)
+    {
+        var displayAttr = displayMode ? " display=\"block\"" : "";
+        var inner = ToMathMlNode(element);
+        return $"<math xmlns=\"http://www.w3.org/1998/Math/MathML\"{displayAttr}>{inner}</math>";
+    }
+
+    /// <summary>
+    /// Convert a sequence of OMML elements into a single <c>&lt;math&gt;</c> element.
+    /// </summary>
+    public static string ToMathMl(IEnumerable<OpenXmlElement> elements, bool displayMode = false)
+    {
+        var displayAttr = displayMode ? " display=\"block\"" : "";
+        var inner = string.Concat(elements.Select(ToMathMlNode));
+        return $"<math xmlns=\"http://www.w3.org/1998/Math/MathML\"{displayAttr}>{inner}</math>";
+    }
+
+    private const string MathNs = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+
+    private static string MathMlEscape(string s) =>
+        s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+
+    private static string MathMlArg(OpenXmlElement? arg)
+    {
+        if (arg == null) return "<mrow></mrow>";
+        var content = string.Concat(arg.ChildElements.Where(c => !c.LocalName.EndsWith("Pr", StringComparison.Ordinal)).Select(ToMathMlNode));
+        return $"<mrow>{content}</mrow>";
+    }
+
+    private static string ToMathMlNode(OpenXmlElement element)
+    {
+        switch (element.LocalName)
+        {
+            case "oMathPara":
+            {
+                var maths = element.ChildElements.Where(e => e.LocalName == "oMath").ToList();
+                if (maths.Count <= 1)
+                    return string.Concat(maths.Select(ToMathMlNode));
+                var rows = string.Concat(maths.Select(m => $"<mtr><mtd>{ToMathMlNode(m)}</mtd></mtr>"));
+                return $"<mtable>{rows}</mtable>";
+            }
+
+            case "oMath":
+                return $"<mrow>{string.Concat(element.ChildElements.Where(c => !c.LocalName.EndsWith("Pr", StringComparison.Ordinal)).Select(ToMathMlNode))}</mrow>";
+
+            case "r":
+            {
+                var rPr = element.ChildElements.FirstOrDefault(e => e.LocalName == "rPr");
+                var isNor = rPr?.ChildElements.Any(e => e.LocalName == "nor") == true;
+                var sty = rPr?.ChildElements.FirstOrDefault(e => e.LocalName == "sty")
+                    ?.GetAttribute("val", MathNs).Value;
+                var text = string.Concat(element.ChildElements.Where(e => e.LocalName == "t").Select(t => t.InnerText));
+                if (string.IsNullOrEmpty(text)) return "";
+                return TokenizeMathRunToMathMl(text, isNor, sty);
+            }
+
+            case "sSub":
+            {
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var sub = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "sub"));
+                return $"<msub>{b}{sub}</msub>";
+            }
+
+            case "sSup":
+            {
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var sup = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "sup"));
+                return $"<msup>{b}{sup}</msup>";
+            }
+
+            case "sSubSup":
+            {
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var sub = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "sub"));
+                var sup = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "sup"));
+                return $"<msubsup>{b}{sub}{sup}</msubsup>";
+            }
+
+            case "sPre":
+            {
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var sub = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "sub"));
+                var sup = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "sup"));
+                return $"<mmultiscripts>{b}<mprescripts/>{sub}{sup}</mmultiscripts>";
+            }
+
+            case "f":
+            {
+                var fPr = element.ChildElements.FirstOrDefault(e => e.LocalName == "fPr");
+                var fType = fPr?.ChildElements.FirstOrDefault(e => e.LocalName == "type")
+                    ?.GetAttribute("val", MathNs).Value;
+                var num = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "num"));
+                var den = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "den"));
+                if (fType == "noBar")
+                    return $"<mfrac linethickness=\"0\">{num}{den}</mfrac>";
+                if (fType == "lin")
+                    return $"<mrow>{num}<mo>/</mo>{den}</mrow>";
+                return $"<mfrac>{num}{den}</mfrac>";
+            }
+
+            case "rad":
+            {
+                var deg = element.ChildElements.FirstOrDefault(e => e.LocalName == "deg");
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var degContent = deg != null
+                    ? string.Concat(deg.ChildElements.Where(c => !c.LocalName.EndsWith("Pr", StringComparison.Ordinal)).Select(ToMathMlNode))
+                    : "";
+                return string.IsNullOrEmpty(degContent)
+                    ? $"<msqrt>{b}</msqrt>"
+                    : $"<mroot>{b}<mrow>{degContent}</mrow></mroot>";
+            }
+
+            case "nary":
+            {
+                var naryPr = element.ChildElements.FirstOrDefault(e => e.LocalName == "naryPr");
+                var chr = naryPr?.ChildElements.FirstOrDefault(e => e.LocalName == "chr")
+                    ?.GetAttribute("val", MathNs).Value ?? "\u222B";
+                var limLoc = naryPr?.ChildElements.FirstOrDefault(e => e.LocalName == "limLoc")
+                    ?.GetAttribute("val", MathNs).Value;
+                var subEl = element.ChildElements.FirstOrDefault(e => e.LocalName == "sub");
+                var supEl = element.ChildElements.FirstOrDefault(e => e.LocalName == "sup");
+                var subContent = subEl != null ? string.Concat(subEl.ChildElements.Where(c => !c.LocalName.EndsWith("Pr", StringComparison.Ordinal)).Select(ToMathMlNode)) : "";
+                var supContent = supEl != null ? string.Concat(supEl.ChildElements.Where(c => !c.LocalName.EndsWith("Pr", StringComparison.Ordinal)).Select(ToMathMlNode)) : "";
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var op = $"<mo largeop=\"true\">{MathMlEscape(chr)}</mo>";
+                bool underOver = limLoc == "undOvr" || (limLoc == null && chr is "\u2211" or "\u220F" or "\u22C0" or "\u22C1" or "\u22C2" or "\u22C3");
+                string opWithLimits;
+                if (!string.IsNullOrEmpty(subContent) && !string.IsNullOrEmpty(supContent))
+                    opWithLimits = underOver ? $"<munderover>{op}<mrow>{subContent}</mrow><mrow>{supContent}</mrow></munderover>" : $"<msubsup>{op}<mrow>{subContent}</mrow><mrow>{supContent}</mrow></msubsup>";
+                else if (!string.IsNullOrEmpty(subContent))
+                    opWithLimits = underOver ? $"<munder>{op}<mrow>{subContent}</mrow></munder>" : $"<msub>{op}<mrow>{subContent}</mrow></msub>";
+                else if (!string.IsNullOrEmpty(supContent))
+                    opWithLimits = underOver ? $"<mover>{op}<mrow>{supContent}</mrow></mover>" : $"<msup>{op}<mrow>{supContent}</mrow></msup>";
+                else
+                    opWithLimits = op;
+                return $"<mrow>{opWithLimits}{b}</mrow>";
+            }
+
+            case "d":
+            {
+                var dPr = element.ChildElements.FirstOrDefault(e => e.LocalName == "dPr");
+                var begAttr = dPr?.ChildElements.FirstOrDefault(e => e.LocalName == "begChr")?.GetAttribute("val", MathNs).Value;
+                var endAttr = dPr?.ChildElements.FirstOrDefault(e => e.LocalName == "endChr")?.GetAttribute("val", MathNs).Value;
+                var sepAttr = dPr?.ChildElements.FirstOrDefault(e => e.LocalName == "sepChr")?.GetAttribute("val", MathNs).Value;
+                var beg = begAttr ?? "(";
+                var end = endAttr ?? ")";
+                var sep = sepAttr ?? "|";
+                var args = element.ChildElements.Where(e => e.LocalName == "e").Select(MathMlArg).ToList();
+                var sb = new System.Text.StringBuilder("<mrow>");
+                if (!string.IsNullOrEmpty(beg)) sb.Append($"<mo stretchy=\"true\">{MathMlEscape(beg)}</mo>");
+                for (int i = 0; i < args.Count; i++)
+                {
+                    if (i > 0 && !string.IsNullOrEmpty(sep))
+                        sb.Append($"<mo stretchy=\"true\">{MathMlEscape(sep)}</mo>");
+                    sb.Append(args[i]);
+                }
+                if (!string.IsNullOrEmpty(end)) sb.Append($"<mo stretchy=\"true\">{MathMlEscape(end)}</mo>");
+                sb.Append("</mrow>");
+                return sb.ToString();
+            }
+
+            case "limUpp":
+            {
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var lim = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "lim"));
+                return $"<mover>{b}{lim}</mover>";
+            }
+
+            case "limLow":
+            {
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                var lim = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "lim"));
+                return $"<munder>{b}{lim}</munder>";
+            }
+
+            case "bar":
+            {
+                var barPr = element.ChildElements.FirstOrDefault(e => e.LocalName == "barPr");
+                var pos = barPr?.ChildElements.FirstOrDefault(e => e.LocalName == "pos")?.GetAttribute("val", MathNs).Value;
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                return pos == "bot"
+                    ? $"<munder>{b}<mo stretchy=\"true\">_</mo></munder>"
+                    : $"<mover>{b}<mo stretchy=\"true\">\u00AF</mo></mover>";
+            }
+
+            case "acc":
+            {
+                var accPr = element.ChildElements.FirstOrDefault(e => e.LocalName == "accPr");
+                var chr = accPr?.ChildElements.FirstOrDefault(e => e.LocalName == "chr")?.GetAttribute("val", MathNs).Value ?? "\u0302";
+                var displayChr = chr switch
+                {
+                    "\u0302" => "^",
+                    "\u0303" => "~",
+                    "\u0304" => "\u00AF",
+                    "\u0307" => "\u02D9",
+                    "\u0308" => "\u00A8",
+                    "\u20D7" => "\u2192",
+                    _ => chr,
+                };
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                return $"<mover accent=\"true\">{b}<mo>{MathMlEscape(displayChr)}</mo></mover>";
+            }
+
+            case "func":
+            {
+                var fName = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "fName"));
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                return $"<mrow>{fName}<mo>\u2061</mo>{b}</mrow>";
+            }
+
+            case "m":
+            {
+                var rows = element.ChildElements.Where(e => e.LocalName == "mr")
+                    .Select(mr => "<mtr>" + string.Concat(mr.ChildElements.Where(e => e.LocalName == "e").Select(e => $"<mtd>{MathMlArg(e)}</mtd>")) + "</mtr>");
+                return $"<mtable>{string.Concat(rows)}</mtable>";
+            }
+
+            case "eqArr":
+            {
+                var rows = element.ChildElements.Where(e => e.LocalName == "e")
+                    .Select(e => $"<mtr><mtd>{MathMlArg(e)}</mtd></mtr>");
+                return $"<mtable>{string.Concat(rows)}</mtable>";
+            }
+
+            case "groupChr":
+            {
+                var pr = element.ChildElements.FirstOrDefault(e => e.LocalName == "groupChrPr");
+                var chr = pr?.ChildElements.FirstOrDefault(e => e.LocalName == "chr")?.GetAttribute("val", MathNs).Value ?? "\u23DF";
+                var pos = pr?.ChildElements.FirstOrDefault(e => e.LocalName == "pos")?.GetAttribute("val", MathNs).Value ?? "bot";
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                return pos == "top"
+                    ? $"<mover>{b}<mo stretchy=\"true\">{MathMlEscape(chr)}</mo></mover>"
+                    : $"<munder>{b}<mo stretchy=\"true\">{MathMlEscape(chr)}</mo></munder>";
+            }
+
+            case "phant":
+            {
+                var b = MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+                return $"<mphantom>{b}</mphantom>";
+            }
+
+            case "box":
+            case "borderBox":
+                return MathMlArg(element.ChildElements.FirstOrDefault(e => e.LocalName == "e"));
+
+            default:
+                if (element.LocalName.EndsWith("Pr", StringComparison.Ordinal)) return "";
+                return string.Concat(element.ChildElements.Select(ToMathMlNode));
+        }
+    }
+
+    private static string TokenizeMathRunToMathMl(string text, bool isNor, string? sty)
+    {
+        if (isNor || sty == "p")
+            return $"<mtext>{MathMlEscape(text)}</mtext>";
+
+        var sb = new System.Text.StringBuilder();
+        int i = 0;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            if (char.IsWhiteSpace(c))
+            {
+                i++;
+                continue;
+            }
+            if (char.IsDigit(c))
+            {
+                int start = i;
+                while (i < text.Length && (char.IsDigit(text[i]) || (text[i] == '.' && i + 1 < text.Length && char.IsDigit(text[i + 1]))))
+                    i++;
+                sb.Append($"<mn>{MathMlEscape(text[start..i])}</mn>");
+                continue;
+            }
+            if (char.IsLetter(c))
+            {
+                int start = i;
+                while (i < text.Length && char.IsLetter(text[i]))
+                    i++;
+                var word = text[start..i];
+                var variant = sty switch
+                {
+                    "b" => " mathvariant=\"bold\"",
+                    "bi" => " mathvariant=\"bold-italic\"",
+                    _ => word.Length > 1 ? " mathvariant=\"normal\"" : "",
+                };
+                sb.Append($"<mi{variant}>{MathMlEscape(word)}</mi>");
+                continue;
+            }
+            // Operator / punctuation: render ASCII '-' as proper mathematical minus U+2212
+            var opStr = c == '-' ? "\u2212" : c.ToString();
+            sb.Append($"<mo>{MathMlEscape(opStr)}</mo>");
+            i++;
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
     /// Concat oMath/oMathPara children with whitespace deduping at sibling
     /// boundaries. SymbolToCommandMap entries (e.g. "\pm ", "\sqrt ") encode
     /// a trailing space so the LaTeX command can't fuse with the next token

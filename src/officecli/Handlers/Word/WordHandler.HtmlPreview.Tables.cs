@@ -624,7 +624,8 @@ public partial class WordHandler
                         {
                             CloseCellList();
                             var mathLatex = FormulaParser.ToLatex(cellOMath);
-                            sb.Append($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(mathLatex)}\" data-display=\"true\"></span></div>");
+                            var mathMl = FormulaParser.ToMathMl(cellOMath, displayMode: true);
+                            sb.Append($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(mathLatex)}\" data-display=\"true\">{mathMl}</span></div>");
                             return;
                         }
                         var listStyle = GetParagraphListStyle(cellPara);

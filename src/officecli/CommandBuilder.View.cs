@@ -112,7 +112,9 @@ static partial class CommandBuilder
                 return 0;
             }
 
-            // Try resident first
+            // Try resident first — attach if one is already open for this file
+            // (so uncommitted edits are visible), but do not auto-start a
+            // background `__resident-serve__` process for a read-only view.
             if (TryResident(file.FullName, req =>
             {
                 req.Command = "view";
@@ -135,7 +137,7 @@ static partial class CommandBuilder
                 if (gridCols != 0) req.Args["grid"] = gridCols.ToString(); // -1 = auto
                 if (renderMode != "auto") req.Args["render"] = renderMode;
                 if (withPages) req.Args["page-count"] = "true";
-            }, json) is {} rc) return rc;
+            }, json, autoStart: false) is {} rc) return rc;
 
             using var handler = DocumentHandlerFactory.Open(file.FullName);
             return RunView(handler, file.FullName, new ViewArgs(mode, start, end, maxLines, issueType, limit, colsStr,

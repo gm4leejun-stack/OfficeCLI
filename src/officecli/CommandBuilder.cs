@@ -590,7 +590,7 @@ static partial class CommandBuilder
     private const int ResidentBusyConnectTimeoutMs = 30000;
     private const int ResidentBusyMaxRetries = 3;
 
-    internal static int? TryResident(string filePath, Action<ResidentRequest> configure, bool json = false)
+    internal static int? TryResident(string filePath, Action<ResidentRequest> configure, bool json = false, bool autoStart = true)
     {
         string? lostEdits = null;
         // Step 1: does a resident own this file? Probe via the -ping pipe,
@@ -607,6 +607,11 @@ static partial class CommandBuilder
                 if (json) OfficeCli.Core.WarningContext.Add(lostEdits, ResidentDirtyMarker.WarningCode);
                 Console.Error.WriteLine($"WARNING: {lostEdits}");
             }
+            // Read-only commands (e.g. `view`) attach to an already-running
+            // resident so they see uncommitted edits, but must NOT spawn a
+            // detached background `__resident-serve__` daemon on their own.
+            if (!autoStart)
+                return null;
             // No resident running — auto-start one to avoid file-lock conflicts
             // when multiple commands hit the same file in parallel.
             // Opt-out: OFFICECLI_NO_AUTO_RESIDENT=1 disables auto-start (e.g.

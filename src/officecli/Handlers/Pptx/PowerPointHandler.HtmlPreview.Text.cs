@@ -652,13 +652,15 @@ public partial class PowerPointHandler
                                 if (oMath != null)
                                 {
                                     var latex = FormulaParser.ToLatex(oMath);
+                                    var isDisplay = oMath.LocalName == "oMathPara";
+                                    var mathMl = FormulaParser.ToMathMl(oMath, displayMode: isDisplay);
                                     // <m:oMathPara> is a display equation on its own
                                     // line; a bare <m:oMath> sits inline in the
                                     // sentence. Tell the KaTeX bootstrap which one it
                                     // is — rendering everything in displayMode broke
                                     // "The value is [x + y]." into three lines.
-                                    var display = oMath.LocalName == "oMathPara" ? " data-display=\"1\"" : "";
-                                    sb.Append($"<span class=\"katex-formula\"{display} data-formula=\"{HtmlEncode(latex)}\"></span>");
+                                    var display = isDisplay ? " data-display=\"1\"" : "";
+                                    sb.Append($"<span class=\"katex-formula\"{display} data-formula=\"{HtmlEncode(latex)}\">{mathMl}</span>");
                                 }
                             }
                             catch { }

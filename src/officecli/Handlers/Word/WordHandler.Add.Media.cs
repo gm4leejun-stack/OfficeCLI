@@ -13,6 +13,83 @@ namespace OfficeCli.Handlers;
 
 public partial class WordHandler
 {
+    /// <summary>
+    /// Reject Excel worksheet range references (e.g. <c>Experiment!$B$2:$B$5</c>)
+    /// on Word (<c>.docx</c>) chart properties where no inline data is provided.
+    /// Unlike <c>.xlsx</c> charts, a standalone <c>.docx</c> has no host workbook
+    /// to resolve sheet ranges, so accepting them produces an empty cache and a
+    /// blank chart with only a legend. Round-trip <c>dump → batch</c> replays
+    /// remain unaffected because they supply inline <c>categories=</c> and
+    /// <c>data=</c> alongside <c>categoriesRef=</c>/<c>seriesN.valuesRef=</c>.
+    /// </summary>
+    private static void ValidateDocxChartRangeReferences(Dictionary<string, string> properties)
+    {
+        if (properties.TryGetValue("categories", out var catVal)
+            && !string.IsNullOrWhiteSpace(catVal)
+            && Core.ChartHelper.IsRangeReference(catVal))
+        {
+            ThrowDocxRangeRefError("categories", catVal);
+        }
+
+        foreach (var kv in properties)
+        {
+            var key = kv.Key;
+            var val = kv.Value;
+            if (string.IsNullOrWhiteSpace(val)) continue;
+            if (!key.StartsWith("series", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var suffix = key[6..];
+            var dotIdx = suffix.IndexOf('.');
+            bool isSeriesValueKey;
+            if (dotIdx < 0)
+            {
+                // Legacy `series{N}=...`
+                isSeriesValueKey = int.TryParse(suffix, out var n) && n >= 1;
+            }
+            else
+            {
+                var idxPart = suffix[..dotIdx];
+                var propPart = suffix[(dotIdx + 1)..];
+                isSeriesValueKey = int.TryParse(idxPart, out var n) && n >= 1
+                    && (propPart.Equals("values", StringComparison.OrdinalIgnoreCase)
+                        || propPart.Equals("categories", StringComparison.OrdinalIgnoreCase)
+                        || propPart.Equals("bubbleSize", StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (isSeriesValueKey && Core.ChartHelper.IsRangeReference(val))
+                ThrowDocxRangeRefError(key, val);
+        }
+    }
+
+    private static void ValidateDocxChartSeriesNotEmpty(
+        Dictionary<string, string> properties,
+        List<(string name, double[] values)> seriesData)
+    {
+        for (int i = 0; i < seriesData.Count; i++)
+        {
+            if (seriesData[i].values.Length > 0) continue;
+            var refKey = $"series{i + 1}.valuesRef";
+            if (properties.TryGetValue(refKey, out var refVal) && !string.IsNullOrWhiteSpace(refVal))
+                ThrowDocxRangeRefError(refKey, refVal);
+            throw new Core.CliException(
+                $"Word (.docx) chart series '{seriesData[i].name}' has no numeric data values.")
+            {
+                Code = "invalid_value",
+                Suggestion = "Pass inline comma-separated numbers, e.g. categories=\"A,B,C\" data=\"Series1:10,20,30;Series2:15,25,35\" or series1.values=\"10,20,30\"."
+            };
+        }
+    }
+
+    private static void ThrowDocxRangeRefError(string key, string value)
+    {
+        throw new Core.CliException(
+            $"Word (.docx) charts do not support Excel worksheet range references ('{value}' in '{key}').")
+        {
+            Code = "invalid_value",
+            Suggestion = "Pass inline comma-separated values instead, e.g. categories=\"A,B,C\" data=\"Series1:10,20,30;Series2:15,25,35\" or series1.values=\"10,20,30\"."
+        };
+    }
+
     private string AddChart(OpenXmlElement parent, string parentPath, int? index, Dictionary<string, string> properties)
     {
         // CONSISTENCY(host-part-rel): same routing as AddPicture (round23 E) and
@@ -31,12 +108,19 @@ public partial class WordHandler
         if (properties.TryGetValue("charttype", out var ctVal) || properties.TryGetValue("type", out ctVal))
             chartType = ctVal;
         var chartTitle = properties.GetValueOrDefault("title");
+        // Word (.docx) charts have no host Excel workbook to resolve worksheet
+        // range references like "Experiment!$B$2:$B$5". Reject them up front
+        // instead of silently emitting an empty numCache/strCache (blank chart).
+        ValidateDocxChartRangeReferences(properties);
+
         var categories = Core.ChartHelper.ParseCategories(properties);
         var seriesData = Core.ChartHelper.ParseSeriesData(properties);
 
         if (seriesData.Count == 0)
             throw new ArgumentException("Chart requires data. Use: data=\"Series1:1,2,3;Series2:4,5,6\" " +
                 "or series1=\"Revenue:100,200,300\"");
+
+        ValidateDocxChartSeriesNotEmpty(properties, seriesData);
 
         // Dimensions (default: 15cm x 10cm)
         long chartCx = properties.TryGetValue("width", out var chartWStr) ? ParseEmu(chartWStr) : 5400000;

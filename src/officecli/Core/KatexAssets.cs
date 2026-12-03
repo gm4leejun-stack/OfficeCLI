@@ -44,19 +44,27 @@ internal static class KatexAssets
     private const string JsId = "ocli-katex-js";
 
     /// <summary>
-    /// The &lt;link&gt; + &lt;script&gt; pair that loads KaTeX, with its fallback
-    /// chain. <paramref name="finalFallbackJs"/> runs when both the mirror and
-    /// the CDN script fail.
+    /// The &lt;link&gt; + &lt;script&gt; loader that loads KaTeX, with its
+    /// mirror-first → CDN-retry → fallback chain.
+    /// In headless <c>#screenshot</c> mode, skips remote network requests
+    /// completely so screenshots never stall on unreachable CDNs — native
+    /// HTML5 MathML (<c>&lt;math&gt;</c>) embedded inside each
+    /// <c>.katex-formula</c> span renders offline instantaneously.
     /// </summary>
     public static string HeadTags(string finalFallbackJs) =>
         $"<script{PreviewCsp.NonceAttr}>(function(){{"
-        + "document.addEventListener('load',function(e){var t=e.target;"
-        + $"if(t&&t.id==='{CssId}')t.media='all';}},true);"
-        + "document.addEventListener('error',function(e){var t=e.target;if(!t)return;"
-        + $"if(t.id==='{CssId}'){{if(!t.dataset.f){{t.dataset.f=1;t.href='{CdnCssUrl}'}}else{{t.remove()}}}}"
-        + $"else if(t.id==='{JsId}'){{var s=document.createElement('script');s.src='{CdnJsUrl}';"
-        + "s.onerror=function(){" + finalFallbackJs + "};document.head.appendChild(s)}"
-        + "},true);})();</script>\n"
-        + $"<link id=\"{CssId}\" rel=\"stylesheet\" href=\"{CssUrl}\" media=\"print\">\n"
-        + $"<script id=\"{JsId}\" defer src=\"{JsUrl}\"{PreviewCsp.NonceAttr}></script>";
+        + "if(location.hash==='#screenshot')return;"
+        + "var l=document.createElement('link');l.id='" + CssId + "';l.rel='stylesheet';l.href='" + CssUrl + "';l.media='print';"
+        + "l.onload=function(){this.media='all';};"
+        + "l.onerror=function(){if(!this.dataset.f){this.dataset.f=1;this.href='" + CdnCssUrl + "'}else{this.remove()}};"
+        + "document.head.appendChild(l);"
+        + "var _render=function(){if(typeof katex==='undefined')return;"
+        + "document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){"
+        + "try{katex.render(el.dataset.formula,el,{throwOnError:false,displayMode:!!el.dataset.display});}catch(e){}"
+        + "el.classList.add('katex-rendered');});};"
+        + "var s=document.createElement('script');s.id='" + JsId + "';s.defer=true;s.src='" + JsUrl + "';s.onload=_render;"
+        + "s.onerror=function(){var s2=document.createElement('script');s2.src='" + CdnJsUrl + "';s2.onload=_render;"
+        + "s2.onerror=function(){" + finalFallbackJs + "};document.head.appendChild(s2);};"
+        + "document.head.appendChild(s);"
+        + "})();</script>";
 }

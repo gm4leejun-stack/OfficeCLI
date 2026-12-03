@@ -674,7 +674,8 @@ public partial class WordHandler
             else if (child.LocalName == "oMath" || child is M.OfficeMath)
             {
                 var latex = FormulaParser.ToLatex(child);
-                sb.Append($"<span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\"></span>");
+                var mathMl = FormulaParser.ToMathMl(child, displayMode: false);
+                sb.Append($"<span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\">{mathMl}</span>");
             }
             else if (child.LocalName == "oMathPara" || child is M.Paragraph)
             {
@@ -685,7 +686,8 @@ public partial class WordHandler
                 // the HTML preview (issue #183). Emit the same katex span the
                 // body path uses, flagged display so KaTeX centers it.
                 var latex = FormulaParser.ToLatex(child);
-                sb.Append($"<span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\"></span>");
+                var mathMl = FormulaParser.ToMathMl(child, displayMode: true);
+                sb.Append($"<span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\">{mathMl}</span>");
             }
             else if (child.LocalName is "sdt" or "smartTag" or "customXml" or "fldSimple")
             {

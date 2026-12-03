@@ -260,6 +260,7 @@ public partial class WordHandler
                 // quote-wrapping is JSON-safe (no escapable characters survive).
                 var famJson = "[" + string.Join(",", webFontCandidates.Select(f => $"\"{f}\"")) + "]";
                 sb.AppendLine($"<script{Core.PreviewCsp.NonceAttr}>(function(){{");
+                sb.AppendLine("if(location.hash==='#screenshot')return;");
                 sb.AppendLine($"var fams={famJson};");
                 sb.AppendLine("function w(f,fb){var c=w.c||(w.c=document.createElement('canvas').getContext('2d'));c.font='72px '+(f?'\"'+f+'\",':'')+fb;return c.measureText('mmmmmmmmmmlliWW@#\\u5e05\\u6c38\\u306e\\ud55c').width;}");
                 sb.AppendLine("function has(f){try{return w(f,'monospace')!==w(null,'monospace')||w(f,'serif')!==w(null,'serif');}catch(e){return true;}}");
@@ -278,7 +279,9 @@ public partial class WordHandler
         if (hasMathFormulas)
         {
             // CONSISTENCY(katex-mirror): mirror-first with CDN fallback chain — see Core/KatexAssets.
-            sb.AppendLine(Core.KatexAssets.HeadTags("document.querySelectorAll('.katex-formula').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666'})"));
+            // Only fall back to monospace raw LaTeX when no native <math> element was emitted.
+            sb.AppendLine("<style>.equation{text-align:center;margin:8pt 0;}.katex-formula math{font-size:1.08em;font-family:\"Cambria Math\",\"STIX Two Math\",\"Latin Modern Math\",\"Apple Symbols\",serif;}</style>");
+            sb.AppendLine(Core.KatexAssets.HeadTags("document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){if(el.querySelector('math')){el.classList.add('katex-rendered');return;}el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666'})"));
         }
         sb.AppendLine("</head>");
         sb.AppendLine("<body>");
@@ -621,11 +624,11 @@ public partial class WordHandler
         sb.AppendLine("function _wordInit(){");
         sb.AppendLine("  if(typeof katex!=='undefined'){");
         sb.AppendLine("    document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){");
-        sb.AppendLine("      try{katex.render(el.dataset.formula,el,{throwOnError:false,displayMode:!!el.dataset.display});}catch(e){el.textContent=el.dataset.formula+' (Error: '+e.message+'. See https://katex.org/docs/supported.html for supported syntax.)';}");
+        sb.AppendLine("      try{katex.render(el.dataset.formula,el,{throwOnError:false,displayMode:!!el.dataset.display});}catch(e){if(!el.querySelector('math')){el.textContent=el.dataset.formula+' (Error: '+e.message+'. See https://katex.org/docs/supported.html for supported syntax.)';}}");
         sb.AppendLine("      el.classList.add('katex-rendered');");
         sb.AppendLine("    });");
         sb.AppendLine("  }else{");
-        sb.AppendLine("    document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666';});");
+        sb.AppendLine("    document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){if(el.querySelector('math'))return;el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666';});");
         sb.AppendLine("  }");
         // CJK punctuation compression (~25% per JIS X4051): negative margin on punctuation
         sb.AppendLine("  (function(){");
@@ -1391,7 +1394,7 @@ public partial class WordHandler
     // CONSISTENCY(katex-mirror): mirror-first, CDN retry, then plain-text fallback.
     var link=document.createElement('link');link.rel='stylesheet';link.href='{{KATEX_CSS}}';link.onerror=function(){if(!this.dataset.f){this.dataset.f=1;this.href='{{KATEX_CSS_CDN}}';}else{this.remove();}};document.head.appendChild(link);
     var _kOk=function(){(window._katexCallbacks||[]).forEach(function(f){try{f();}catch(e){}});window._katexCallbacks=[];};
-    var _kFail=function(){document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666';el.classList.add('katex-rendered');});};
+    var _kFail=function(){document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){if(el.querySelector('math')){el.classList.add('katex-rendered');return;}el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666';el.classList.add('katex-rendered');});};
     var s=document.createElement('script');s.src='{{KATEX_JS}}';s.onload=_kOk;
     s.onerror=function(){var s2=document.createElement('script');s2.src='{{KATEX_JS_CDN}}';s2.onload=_kOk;s2.onerror=_kFail;document.head.appendChild(s2);};
     document.head.appendChild(s);
@@ -2967,7 +2970,8 @@ public partial class WordHandler
                 {
                     CloseAllLists(sb, listStack, ref currentListType, ref pendingLiClose);
                     var latex = FormulaParser.ToLatex(oMathPara);
-                    sb.AppendLine($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\"></span></div>");
+                    var mathMl = FormulaParser.ToMathMl(oMathPara, displayMode: true);
+                    sb.AppendLine($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\">{mathMl}</span></div>");
                     continue;
                 }
 
@@ -3375,7 +3379,8 @@ public partial class WordHandler
                     if (mathElements.Count > 0 && runs.Count == 0 && string.IsNullOrWhiteSpace(text))
                     {
                         var latex = string.Concat(mathElements.Select(FormulaParser.ToLatex));
-                        sb.AppendLine($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\"></span></div>");
+                        var mathMl = FormulaParser.ToMathMl(mathElements, displayMode: true);
+                        sb.AppendLine($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\">{mathMl}</span></div>");
                         continue;
                     }
 
@@ -3439,7 +3444,8 @@ public partial class WordHandler
             {
                 CloseAllLists(sb, listStack, ref currentListType, ref pendingLiClose);
                 var latex = FormulaParser.ToLatex(element);
-                sb.AppendLine($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\"></span></div>");
+                var mathMl = FormulaParser.ToMathMl(element, displayMode: true);
+                sb.AppendLine($"<div class=\"equation\"><span class=\"katex-formula\" data-formula=\"{HtmlEncodeAttr(latex)}\" data-display=\"true\">{mathMl}</span></div>");
             }
             else if (element is Table table)
             {

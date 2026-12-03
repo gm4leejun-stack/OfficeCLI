@@ -156,6 +156,8 @@ public partial class WordHandler
             }
         }
 
+        ValidateDocxChartRangeReferences(chartProps);
+
         if (chartInfo.IsExtended)
         {
             // cx:chart — delegates to ChartExBuilder.SetChartProperties.
