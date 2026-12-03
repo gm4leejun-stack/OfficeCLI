@@ -1118,6 +1118,11 @@ public class ResidentServer : IDisposable
                 warning.Code = "invalid_number_format";
                 warning.Message = line.Substring("Warning: ".Length).Trim();
             }
+            else if (line.StartsWith(OfficeCli.Core.IssuesSummary.LinePrefix, StringComparison.Ordinal))
+            {
+                warning.Code = OfficeCli.Core.IssuesSummary.WarningCode;
+                warning.Message = line.Substring(OfficeCli.Core.IssuesSummary.LinePrefix.Length).Trim();
+            }
             else warning.Code = "warning";
             return warning;
         }).ToList();
@@ -1244,7 +1249,7 @@ public class ResidentServer : IDisposable
                 NotifyWatchFullRefresh();
                 break;
             case "validate":
-                ExecuteValidate();
+                ExecuteValidate(request);
                 break;
             case "save":
                 ExecuteSave();
@@ -2095,13 +2100,23 @@ public class ResidentServer : IDisposable
     // the request to exit 2 (applied with caveats), never 1.
     private bool _lastRawMutationHadValidationCaveats;
 
-    private void ExecuteValidate()
+    private void ExecuteValidate(ResidentRequest req)
     {
         var errors = _handler.Validate();
         _lastValidateErrorCount = errors.Count;
+        var issues = OfficeCli.Core.IssuesSummary.SafeCollect(_handler);
+        if (req.Json)
+        {
+            Console.WriteLine(CommandBuilder.FormatValidationErrors(errors, issues));
+            if (issues.Count > 0)
+                Console.Error.WriteLine(OfficeCli.Core.IssuesSummary.FormatLine(issues, _filePath));
+            return;
+        }
         if (errors.Count == 0)
         {
             Console.WriteLine("Validation passed: no errors found.");
+            if (issues.Count > 0)
+                Console.WriteLine(OfficeCli.Core.IssuesSummary.FormatLine(issues, _filePath));
         }
         else
         {
@@ -2112,6 +2127,8 @@ public class ResidentServer : IDisposable
                 if (err.Path != null) Console.Error.WriteLine($"    Path: {err.Path}");
                 if (err.Part != null) Console.Error.WriteLine($"    Part: {err.Part}");
             }
+            if (issues.Count > 0)
+                Console.Error.WriteLine(OfficeCli.Core.IssuesSummary.FormatLine(issues, _filePath));
         }
     }
 

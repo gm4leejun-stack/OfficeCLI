@@ -420,12 +420,25 @@ static partial class CommandBuilder
                     { Code = "no_screenshot_backend" };
                 }
             }
-            EmitPathOrText(Path.GetFullPath(pngPath), json);
+            var issues = IssuesSummary.SafeCollect(handler);
+            if (json)
+            {
+                var warnings = IssuesSummary.ToWarning(issues, filePath) is { } w
+                    ? new List<CliWarning> { w }
+                    : null;
+                Console.WriteLine(OutputFormatter.WrapEnvelopeText(Path.GetFullPath(pngPath), warnings));
+            }
+            else
+            {
+                Console.WriteLine(Path.GetFullPath(pngPath));
+            }
             // Informational slide count on stderr in text mode only: under
             // --json the resident would turn the line into a warning the direct
             // path does not have.
             if (!json && handler is OfficeCli.Handlers.PowerPointHandler pptCount)
                 Console.Error.WriteLine($"[pages] total={pptCount.GetSlideCount()}");
+            if (!json && issues.Count > 0)
+                Console.Error.WriteLine(IssuesSummary.FormatLine(issues, filePath));
             if (browser)
             {
                 try

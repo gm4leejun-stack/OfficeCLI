@@ -1631,7 +1631,7 @@ static partial class CommandBuilder
         }
     }
 
-    private static string FormatValidationErrors(List<ValidationError> errors)
+    internal static string FormatValidationErrors(List<ValidationError> errors, List<DocumentIssue>? issues = null)
     {
         var sb = new StringBuilder();
         sb.Append("{\"count\":").Append(errors.Count).Append(",\"errors\":[");
@@ -1645,7 +1645,12 @@ static partial class CommandBuilder
             if (e.Part != null) sb.Append(",\"part\":\"").Append(EscapeJson(e.Part)).Append('"');
             sb.Append('}');
         }
-        sb.Append("]}");
+        sb.Append(']');
+        if (issues is { Count: > 0 } && IssuesSummary.ToJsonObject(issues) is { } summaryObj)
+        {
+            sb.Append(",\"issues\":").Append(summaryObj.ToJsonString(OutputFormatter.PublicJsonOptions));
+        }
+        sb.Append('}');
         return sb.ToString();
     }
 

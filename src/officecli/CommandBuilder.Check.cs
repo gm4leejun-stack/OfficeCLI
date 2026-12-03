@@ -27,20 +27,26 @@ static partial class CommandBuilder
 
             using var handler = DocumentHandlerFactory.Open(file.FullName);
             var errors = handler.Validate();
+            var issues = IssuesSummary.SafeCollect(handler);
             if (json)
             {
-                var validationJson = FormatValidationErrors(errors);
+                var validationJson = FormatValidationErrors(errors, issues);
+                var warnings = IssuesSummary.ToWarning(issues, file.FullName) is { } w
+                    ? new List<CliWarning> { w }
+                    : null;
                 // JSON Envelope contract: validate is a *judgment* command —
                 // schema errors mean the document failed validation, so the
                 // envelope must reflect that on success. exit code already
                 // mirrors this at line below.
-                Console.WriteLine(OutputFormatter.WrapEnvelope(validationJson, success: errors.Count == 0));
+                Console.WriteLine(OutputFormatter.WrapEnvelope(validationJson, warnings, success: errors.Count == 0));
             }
             else
             {
                 if (errors.Count == 0)
                 {
                     Console.WriteLine("Validation passed: no errors found.");
+                    if (issues.Count > 0)
+                        Console.WriteLine(IssuesSummary.FormatLine(issues, file.FullName));
                 }
                 else
                 {
@@ -55,6 +61,8 @@ static partial class CommandBuilder
                         if (err.Path != null) Console.Error.WriteLine($"    Path: {err.Path}");
                         if (err.Part != null) Console.Error.WriteLine($"    Part: {err.Part}");
                     }
+                    if (issues.Count > 0)
+                        Console.Error.WriteLine(IssuesSummary.FormatLine(issues, file.FullName));
                 }
             }
             return errors.Count > 0 ? 1 : 0;
