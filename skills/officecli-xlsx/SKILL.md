@@ -382,7 +382,7 @@ Your first workbook is almost never correct. Treat QA as a bug hunt, not a confi
 
 ### Minimum cycle before "done"
 
-1. `officecli view "$FILE" issues` — empty sheets, broken formulas, missing refs.
+1. `officecli view "$FILE" issues` — empty sheets, broken formulas, missing refs, numeric overflow / precision loss, and chart defects (`chart_overlaps_data`, `chart_overlaps_chart`, `chart_series_missing_title`, supporting TwoCell / OneCell / Absolute anchors).
 2. `officecli view "$FILE" annotated` (sample ranges) — values + types + warnings.
 3. For every Excel error type, query it:
    ```bash
@@ -404,7 +404,7 @@ Your first workbook is almost never correct. Treat QA as a bug hunt, not a confi
    Outcome: charts/wide tables print without mid-chart splits; tall tables stay readable across natural page breaks. Apply to every sheet that holds a chart or a > 8-column table.
 7. If anything failed, fix, then **rerun the full cycle**. One fix commonly creates another problem.
 
-`officecli view issues` + `view html` are the structural QA pair: `issues` catches broken formulas and empty sheets; `view html` (Read the returned HTML path) catches `###`, truncation, and token leakage. Chart fill colors / theme tints can vary across viewers — spot-check in the user's target viewer when color fidelity matters.
+`officecli view issues` + `view html` are the structural QA pair: `issues` catches broken formulas, empty sheets, and chart overlap / missing series titles; `view html` (Read the returned HTML path) catches `###`, truncation, and token leakage. Chart fill colors / theme tints can vary across viewers — spot-check in the user's target viewer when color fidelity matters.
 
 ### Formula verification checklist
 

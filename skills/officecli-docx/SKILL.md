@@ -481,7 +481,7 @@ Fields carry cached values that may be stale or empty at write time — confirm 
 ### QA display notes (don't chase these)
 
 - `view text` shows `"1."` for every numbered list item regardless of rendered number — actual output increments correctly.
-- `view issues` flags "body paragraph missing first-line indent" on cover paragraphs, centered headings, list items, bibliography entries — first-line indent is only required for APA/academic body text; on block-style professional documents these are expected.
+- `view issues` reports "body paragraph missing first-line indent" at `INFO` level for Latin/block-style paragraphs (and `WARN` for CJK body text) — first-line indent is only required for CJK or APA/academic body text; on block-style English documents `INFO` hints are expected.
 
 ## Known Issues & Pitfalls
 

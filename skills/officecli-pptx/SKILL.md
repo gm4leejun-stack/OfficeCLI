@@ -518,7 +518,7 @@ Gates 1–2b are text/schema-level (cannot see a rendered slide); Gate 3 is the 
 Each gate is **run a command, judge its output** — the officecli commands are identical on every OS (macOS / Linux / Windows), so no shell scripting is needed; the judging is yours.
 
 - **Gate 1 — schema.** `officecli validate "<file>"`. Any schema error → REJECT and fix.
-- **Gate 2 — overflow / format / structure.** `officecli view "<file>" issues`. If it lists *any* issue (lines tagged `[O1]`, `[C1]`, `[S1]`, …) → REJECT, fix, re-run until clean.
+- **Gate 2 — overflow / format / structure.** `officecli view "<file>" issues`. Any `ERROR` or `WARN` issue (overflow `[O1]`, low contrast `[C1]`, structure `[S1]`, static Morph `[M1]` / `static_morph_transition`, broken ref `[R1]`, distorted picture `[P1]`, …) → REJECT, fix, re-run until clean. `INFO` hints (such as `text_only_slide` `[L1]` when >=50% of body slides lack visual elements) are advisory layout nudges — enrich plain body slides if appropriate, but do not reject intentional minimalist covers/closings.
 - **Gate 2b — leftover placeholders.** `officecli view "<file>" text`, then scan the output for `xxxx`, `lorem` / `ipsum`, `<TODO>`, `placeholder`, "this slide layout", or empty `()` / `[]`. Any hit → REJECT.
 
 ### Gate 3 — Visual audit (MANDATORY)
