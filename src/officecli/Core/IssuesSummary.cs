@@ -77,6 +77,13 @@ internal static class IssuesSummary
             if (count > 0) byType[name] = count;
         }
 
+        var bySeverity = new JsonObject();
+        foreach (var (severity, name) in OrderedSeverities)
+        {
+            var count = issues.Count(i => i.Severity == severity);
+            if (count > 0) bySeverity[name] = count;
+        }
+
         var topArr = new JsonArray();
         foreach (var g in GroupIssues(issues).Take(3))
         {
@@ -93,6 +100,7 @@ internal static class IssuesSummary
         {
             ["count"] = issues.Count,
             ["byType"] = byType,
+            ["bySeverity"] = bySeverity,
             ["top"] = topArr
         };
     }
@@ -102,6 +110,13 @@ internal static class IssuesSummary
         (IssueType.Format, "Format"),
         (IssueType.Structure, "Structure"),
         (IssueType.Content, "Content")
+    ];
+
+    private static readonly (IssueSeverity Severity, string Name)[] OrderedSeverities =
+    [
+        (IssueSeverity.Error, "Error"),
+        (IssueSeverity.Warning, "Warning"),
+        (IssueSeverity.Info, "Info")
     ];
 
     private static string FormatTypeBreakdown(List<DocumentIssue> issues)

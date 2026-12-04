@@ -4,6 +4,18 @@
 namespace OfficeCli.Core;
 
 /// <summary>
+/// Declarative metadata for a single <c>view issues</c> subtype.
+/// Serves as the single source of truth for validation, opt-in gating,
+/// CLI help text generation, and <see cref="IssueCollector"/> filtering.
+/// </summary>
+public readonly record struct IssueSubtypeSpec(
+    string Name,
+    string Format,
+    IssueType Bucket,
+    IssueSeverity DefaultSeverity,
+    bool IsOptIn = false);
+
+/// <summary>
 /// Central catalogue of <c>view issues --type</c> accepted values. Single
 /// source of truth so the CLI front-end (CommandBuilder.View) and the
 /// resident server (ResidentServer.ExecuteView) reject typos identically
@@ -14,7 +26,7 @@ namespace OfficeCli.Core;
 /// 1. Default subtypes must target universal, objective defects with near-zero
 ///    false positives.
 /// 2. Aesthetic/layout heuristics must be restrained (conservative thresholds,
-///    gentle Info/Warning severity, or registered in <see cref="OptInSubtypes"/>).
+///    gentle Info/Warning severity, or registered with <c>IsOptIn: true</c>).
 /// 3. Never add task-specific or single-scenario business rules here.
 /// </summary>
 public static class IssueSubtypes
@@ -78,24 +90,65 @@ public static class IssueSubtypes
     /// accepts all three, so <c>validate</c> passes. Structure bucket, Error.</summary>
     public const string PresetAdjustRefused = "preset_adjust_refused";
 
-    /// <summary>pptx-only: Slide N (N &gt;= 2) declares a PowerPoint Morph
-    /// transition (<c>morph</c> inside <c>&lt;p:transition&gt;</c>), yet Slide N-1
-    /// and Slide N share no <c>!!</c>-prefixed shape pair with meaningful
+    /// <summary>pptx-only: Slide N (N &gt;= 2) declares a PowerPoint by-object
+    /// Morph transition (<c>morph</c> inside <c>&lt;p:transition&gt;</c>), yet
+    /// Slide N-1 and Slide N share no matched shape pair with meaningful
     /// geometric motion (position delta &gt;= 2cm, size change &gt;= 20%, or
     /// rotation delta &gt;= 10°), so playback degrades to a plain fade.
+    /// Text-level <c>byWord</c>/<c>byChar</c> morphs are skipped.
     /// Format bucket, Warning.</summary>
     public const string StaticMorphTransition = "static_morph_transition";
 
-    /// <summary>pptx-only: an excessive share of slides in the deck (&gt;25%
-    /// and at least 2 slides) contain only unfilled text boxes with no visual
-    /// elements (charts, tables, pictures, connectors, or on-canvas filled
-    /// shapes/cards &gt;= 2cm²). Format bucket, Warning.</summary>
+    /// <summary>pptx-only: an excessive share of body slides in the deck
+    /// contain only plain unfilled, unbordered text boxes with no visual
+    /// elements (backgrounds, charts, tables, pictures, connectors, dividers,
+    /// or visible cards/shapes &gt;= 2cm²). Gentle Info hint; never flags
+    /// minimalist covers or closing slides. Format bucket, Info.</summary>
     public const string TextOnlySlide = "text_only_slide";
 
     /// <summary>docx: an inline picture sits in a paragraph whose effective
     /// line spacing is <c>lineRule="exact"</c> and shorter than the picture.
     /// Word clips the picture to the line height, so only a strip renders.</summary>
     public const string PictureClippedByLineSpacing = "picture_clipped_by_line_spacing";
+
+    /// <summary>Authoritative metadata catalogue for every supported subtype.
+    /// <see cref="ValidSubtypes"/>, <see cref="OptInSubtypes"/>, and
+    /// <see cref="TypeHelpDescription"/> are all derived from this table.</summary>
+    public static readonly IssueSubtypeSpec[] AllSpecs = new[]
+    {
+        // xlsx
+        new IssueSubtypeSpec(FormulaNotEvaluated, "xlsx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(FormulaCacheStale, "xlsx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(FormulaRefMissingSheet, "xlsx", IssueType.Content, IssueSeverity.Error),
+        new IssueSubtypeSpec(FormulaEvalError, "xlsx", IssueType.Content, IssueSeverity.Error),
+        new IssueSubtypeSpec(ChartSeriesRefMissingSheet, "xlsx", IssueType.Content, IssueSeverity.Error),
+        new IssueSubtypeSpec(ChartCacheStale, "xlsx", IssueType.Content, IssueSeverity.Warning, IsOptIn: true),
+        new IssueSubtypeSpec(ChartOverlapsData, "xlsx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(ChartOverlapsChart, "xlsx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(ChartSeriesMissingTitle, "xlsx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(DefinedNameBroken, "xlsx", IssueType.Content, IssueSeverity.Error),
+        new IssueSubtypeSpec(DefinedNameTargetMissing, "xlsx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(NumericOverflow, "xlsx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(GeneralPrecisionLoss, "xlsx", IssueType.Format, IssueSeverity.Warning),
+
+        // docx
+        new IssueSubtypeSpec(FieldNotEvaluated, "docx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(FieldCacheStale, "docx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(PictureClippedByLineSpacing, "docx", IssueType.Format, IssueSeverity.Warning),
+
+        // pptx
+        new IssueSubtypeSpec(SlideFieldNotEvaluated, "pptx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(NotesUnresolvedRid, "pptx", IssueType.Structure, IssueSeverity.Warning),
+        new IssueSubtypeSpec(BrokenPartRef, "pptx", IssueType.Structure, IssueSeverity.Error),
+        new IssueSubtypeSpec(LowContrast, "pptx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(PictureAspectDistorted, "pptx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(PresetAdjustRefused, "pptx", IssueType.Structure, IssueSeverity.Error),
+        new IssueSubtypeSpec(StaticMorphTransition, "pptx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(TextOnlySlide, "pptx", IssueType.Format, IssueSeverity.Info),
+    };
+
+    private static readonly Dictionary<string, IssueSubtypeSpec> SpecsByName =
+        AllSpecs.ToDictionary(s => s.Name, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Broad IssueType bucket names — the canonical surface shown
     /// in error messages and help. Single-letter aliases (<see cref="BucketAliases"/>)
@@ -115,37 +168,46 @@ public static class IssueSubtypes
         BucketNames.Concat(BucketAliases).ToArray();
 
     /// <summary>Every subtype the <c>view issues</c> filter accepts by name.</summary>
-    public static readonly string[] ValidSubtypes = new[]
-    {
-        FormulaNotEvaluated, FormulaCacheStale, FormulaRefMissingSheet, FormulaEvalError,
-        FieldNotEvaluated, FieldCacheStale, PictureClippedByLineSpacing,
-        SlideFieldNotEvaluated, NotesUnresolvedRid, LowContrast, PictureAspectDistorted, PresetAdjustRefused,
-        StaticMorphTransition, TextOnlySlide,
-        ChartSeriesRefMissingSheet, ChartCacheStale, ChartOverlapsData, ChartOverlapsChart, ChartSeriesMissingTitle,
-        DefinedNameBroken, DefinedNameTargetMissing,
-        BrokenPartRef, NumericOverflow, GeneralPrecisionLoss,
-    };
+    public static readonly string[] ValidSubtypes =
+        AllSpecs.Select(s => s.Name).ToArray();
 
     /// <summary>Subtypes that require an exact-name request rather than being
     /// scanned by default or via their broad issue bucket.</summary>
-    public static readonly string[] OptInSubtypes = new[] { ChartCacheStale };
+    public static readonly string[] OptInSubtypes =
+        AllSpecs.Where(s => s.IsOptIn).Select(s => s.Name).ToArray();
+
+    public static bool TryGetSpec(string? subtype, out IssueSubtypeSpec spec)
+    {
+        if (string.IsNullOrWhiteSpace(subtype))
+        {
+            spec = default;
+            return false;
+        }
+        return SpecsByName.TryGetValue(subtype.Trim(), out spec);
+    }
+
+    public static bool IsOptIn(string? subtype)
+        => TryGetSpec(subtype, out var spec) && spec.IsOptIn;
 
     /// <summary>One-line summary suitable for the CLI <c>--type</c> help
-    /// text. Generated from <see cref="ValidSubtypes"/> so the help cannot
+    /// text. Generated from <see cref="AllSpecs"/> so the help cannot
     /// drift from the validator.</summary>
     public static string TypeHelpDescription()
     {
-        var defaults = ValidSubtypes.Where(s => !OptInSubtypes.Contains(s));
+        var defaults = AllSpecs.Where(s => !s.IsOptIn).Select(s => s.Name);
+        var optIns = AllSpecs.Where(s => s.IsOptIn).Select(s => s.Name);
+        var byFormat = new[] { "xlsx", "docx", "pptx" }
+            .Select(fmt => $"{string.Join(" / ", AllSpecs.Where(s => s.Format == fmt).Select(s => s.Name))} apply to {fmt}");
+
         return "Issue type filter. Broad buckets: "
             + string.Join(", ", BucketNames)
             + " (alias " + string.Join(", ", BucketAliases) + "). "
             + "Subtypes (returned by default and via their matching broad bucket): "
             + string.Join(", ", defaults) + ". "
-            + "Opt-in only (request by exact name; not included in --type content): "
-            + string.Join(", ", OptInSubtypes) + ". "
-            + "Subtypes are format-specific — formula_* / chart_* / definedname_* / numeric_overflow apply to xlsx, "
-            + "field_* / picture_clipped_by_line_spacing to docx, slide_field_* / notes_unresolved_rid / broken_part_ref / low_contrast / picture_aspect_distorted / preset_adjust_refused / static_morph_transition / text_only_slide to pptx; requesting a subtype that does not apply to "
-            + "the queried file returns count=0 (not an error). "
+            + "Opt-in only (request by exact name; not included in broad buckets): "
+            + string.Join(", ", optIns) + ". "
+            + "Subtypes are format-specific — " + string.Join("; ", byFormat)
+            + "; requesting a subtype that does not apply to the queried file returns count=0 (not an error). "
             + "All values are case-insensitive and surrounding whitespace is trimmed.";
     }
 
