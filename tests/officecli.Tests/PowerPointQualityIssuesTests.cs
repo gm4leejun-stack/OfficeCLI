@@ -134,27 +134,31 @@ public class PowerPointQualityIssuesTests
     }
 
     [Test]
-    public void TextOnlySlides_ExceedingThreshold_ListsExactSlideNumbers()
+    public void TextOnlySlides_ExceedingBodyThreshold_ListsExactBodySlidesAsInfo()
     {
         var path = CreateTempPptx(presPart =>
         {
-            // Slide 1: plain text boxes only
+            // Slide 1: cover (excluded from body check)
             var s1 = AddBlankSlide(presPart);
-            AppendPlainTextBox(s1, "TextBox 1", 2 * Cm, 2 * Cm, 20 * Cm, 2 * Cm, "Title Slide");
+            AppendPlainTextBox(s1, "Title", 2 * Cm, 2 * Cm, 20 * Cm, 2 * Cm, "Title Slide");
 
-            // Slide 2: plain text + tiny 1cm x 1cm (1cm² < 2cm²) filled dot -> still text-only!
+            // Slide 2: body — plain text + tiny 1cm x 1cm (1cm² < 2cm²) filled dot -> text-only!
             var s2 = AddBlankSlide(presPart);
-            AppendPlainTextBox(s2, "TextBox 1", 2 * Cm, 2 * Cm, 20 * Cm, 2 * Cm, "Bullet Point");
+            AppendPlainTextBox(s2, "TextBox 1", 2 * Cm, 2 * Cm, 20 * Cm, 2 * Cm, "Bullet Point 1");
             AppendFilledCard(s2, "TinyDot", 1 * Cm, 1 * Cm, 1 * Cm, 1 * Cm, "2563EB", "");
 
-            // Slide 3: has a native chart -> visual slide
+            // Slide 3: body — has a native chart -> visual slide
             var s3 = AddBlankSlide(presPart);
             AppendPlainTextBox(s3, "TextBox 1", 2 * Cm, 1 * Cm, 20 * Cm, 1.5 * Cm, "Chart Slide");
             AppendChartFrame(s3, 2 * Cm, 4 * Cm, 18 * Cm, 10 * Cm);
 
-            // Slide 4: plain text boxes only
+            // Slide 4: body — plain text only -> text-only!
             var s4 = AddBlankSlide(presPart);
             AppendPlainTextBox(s4, "TextBox 1", 2 * Cm, 2 * Cm, 20 * Cm, 2 * Cm, "Summary Text");
+
+            // Slide 5: closing slide (excluded from body check)
+            var s5 = AddBlankSlide(presPart);
+            AppendPlainTextBox(s5, "Closing", 2 * Cm, 4 * Cm, 20 * Cm, 2 * Cm, "Thank You");
         });
 
         try
@@ -163,16 +167,100 @@ public class PowerPointQualityIssuesTests
             var issues = handler.ViewAsIssues();
             var textOnly = issues.Where(i => i.Subtype == IssueSubtypes.TextOnlySlide).ToList();
 
+            // 2 of 3 body slides (Slides 2, 4) are text-only (>50% and >=2) -> Info hint
             Assert.That(textOnly.Count, Is.EqualTo(1));
             Assert.That(textOnly[0].Type, Is.EqualTo(IssueType.Format));
-            Assert.That(textOnly[0].Message, Does.Contain("Slides 1, 2, 4"));
-            Assert.That(textOnly[0].Context, Is.EqualTo("Slides 1, 2, 4"));
+            Assert.That(textOnly[0].Severity, Is.EqualTo(IssueSeverity.Info));
+            Assert.That(textOnly[0].Message, Does.Contain("Slides 2, 4"));
+            Assert.That(textOnly[0].Context, Is.EqualTo("Slides 2, 4"));
 
             // Subtype filter + limit=1
             Assert.That(IssueSubtypes.Validate(IssueSubtypes.TextOnlySlide), Is.EqualTo(IssueSubtypes.TextOnlySlide));
             var filtered = handler.ViewAsIssues(IssueSubtypes.TextOnlySlide, limit: 1);
             Assert.That(filtered.Count, Is.EqualTo(1));
             Assert.That(filtered[0].Subtype, Is.EqualTo(IssueSubtypes.TextOnlySlide));
+        }
+        finally
+        {
+            TryDeleteParentDir(path);
+        }
+    }
+
+    [Test]
+    public void MinimalistCoverClosing_Backgrounds_WireframeCards_ReportNoTextOnlyIssue()
+    {
+        var path = CreateTempPptx(presPart =>
+        {
+            // Slide 1: minimalist plain-text cover
+            var s1 = AddBlankSlide(presPart);
+            AppendPlainTextBox(s1, "Cover", 2 * Cm, 4 * Cm, 25 * Cm, 3 * Cm, "Minimalist Cover");
+
+            // Slide 2: gradient background + plain text -> visual
+            var s2 = AddBlankSlide(presPart);
+            s2.Slide!.CommonSlideData!.InsertAt(new Background(
+                new BackgroundProperties(
+                    new Drawing.GradientFill(
+                        new Drawing.GradientStopList(
+                            new Drawing.GradientStop(new Drawing.RgbColorModelHex { Val = "0F172A" }) { Position = 0 },
+                            new Drawing.GradientStop(new Drawing.RgbColorModelHex { Val = "1E293B" }) { Position = 100000 }
+                        )))), 0);
+            AppendPlainTextBox(s2, "Quote", 2 * Cm, 5 * Cm, 24 * Cm, 3 * Cm, "Gradient Canvas");
+
+            // Slide 3: outlined wireframe card (no fill, visible border >= 2cm²) -> visual
+            var s3 = AddBlankSlide(presPart);
+            AppendOutlinedCard(s3, "Wireframe Card", 2 * Cm, 3 * Cm, 10 * Cm, 6 * Cm, "CBD5E1", "Wireframe Metric");
+
+            // Slide 4: minimalist quote slide (1/3 body slides = 33% <= 50%) -> allowed
+            var s4 = AddBlankSlide(presPart);
+            AppendPlainTextBox(s4, "Divider", 2 * Cm, 6 * Cm, 24 * Cm, 2 * Cm, "Section Two");
+
+            // Slide 5: minimalist plain-text closing slide
+            var s5 = AddBlankSlide(presPart);
+            AppendPlainTextBox(s5, "Closing", 2 * Cm, 6 * Cm, 24 * Cm, 2 * Cm, "Q & A");
+        });
+
+        try
+        {
+            using var handler = new PowerPointHandler(path, editable: false);
+            var issues = handler.ViewAsIssues();
+            Assert.That(issues.Any(i => i.Subtype == IssueSubtypes.TextOnlySlide), Is.False);
+        }
+        finally
+        {
+            TryDeleteParentDir(path);
+        }
+    }
+
+    [Test]
+    public void TextMorphByWordAndNativeNonBangMorph_ReportNoStaticMorphIssue()
+    {
+        var path = CreateTempPptx(presPart =>
+        {
+            // Slide 1: shape without !! prefix
+            var s1 = AddBlankSlide(presPart);
+            AppendFilledCard(s1, "HeroCard", 2 * Cm, 2 * Cm, 6 * Cm, 4 * Cm, "2563EB", "Revenue Growth");
+
+            // Slide 2: native PowerPoint morph (byObject, no !! prefix) moving HeroCard by +6cm -> valid!
+            var s2 = AddBlankSlide(presPart);
+            AppendFilledCard(s2, "HeroCard", 8 * Cm, 2 * Cm, 6 * Cm, 4 * Cm, "2563EB", "Revenue Growth");
+            AddP159MorphTransition(s2, "byObject");
+
+            // Slide 3: text-level byWord morph (no shape motion needed) -> valid!
+            var s3 = AddBlankSlide(presPart);
+            AppendFilledCard(s3, "QuoteBox", 8 * Cm, 2 * Cm, 6 * Cm, 4 * Cm, "2563EB", "Growth Revenue");
+            AddP159MorphTransition(s3, "byWord");
+
+            // Slide 4: text-level byChar morph -> valid!
+            var s4 = AddBlankSlide(presPart);
+            AppendFilledCard(s4, "QuoteBox", 8 * Cm, 2 * Cm, 6 * Cm, 4 * Cm, "2563EB", "New Headline");
+            AddP159MorphTransition(s4, "byChar");
+        });
+
+        try
+        {
+            using var handler = new PowerPointHandler(path, editable: false);
+            var issues = handler.ViewAsIssues(IssueSubtypes.StaticMorphTransition);
+            Assert.That(issues, Is.Empty);
         }
         finally
         {
@@ -224,12 +312,10 @@ public class PowerPointQualityIssuesTests
     }
 
     [Test]
-    public void NovaCloudStructuralRepro_DetectsSixStaticMorphPairsAndSixTextOnlySlides()
+    public void MixedTenSlideDeck_DetectsSixStaticMorphPairsAndTextOnlyBodySlides()
     {
-        // Structural twin of NovaCloud_Q3_Management_Review.pptx:
-        // - 10 slides; slides 3, 4, 5, 6 have charts + static !!actor-kpi at (28cm, 3.5cm, 3x1cm)
-        // - slides 1, 2, 7, 8, 9, 10 have only unfilled text boxes (8 & 9 also have static !!actor-kpi)
-        // - slides 3, 4, 5, 6, 8, 9 declare p159:morph transition -> 6 fake morph pairs (2->3, 3->4, 4->5, 5->6, 7->8, 8->9)
+        // 10-slide deck where 4 of 8 body slides (2, 7, 8, 9 = 50%) plus cover/closing are plain text,
+        // and slides 3, 4, 5, 6, 8, 9 declare p159:morph with static !!actor-kpi -> 6 fake morph pairs.
         var path = CreateTempPptx(presPart =>
         {
             for (int slideNum = 1; slideNum <= 10; slideNum++)
@@ -264,14 +350,15 @@ public class PowerPointQualityIssuesTests
 
             var textOnlyIssues = issues.Where(i => i.Subtype == IssueSubtypes.TextOnlySlide).ToList();
             Assert.That(textOnlyIssues.Count, Is.EqualTo(1));
-            Assert.That(textOnlyIssues[0].Context, Is.EqualTo("Slides 1, 2, 7, 8, 9, 10"));
-            Assert.That(textOnlyIssues[0].Message, Does.Contain("Slides 1, 2, 7, 8, 9, 10"));
+            Assert.That(textOnlyIssues[0].Severity, Is.EqualTo(IssueSeverity.Info));
+            Assert.That(textOnlyIssues[0].Context, Is.EqualTo("Slides 2, 7, 8, 9"));
+            Assert.That(textOnlyIssues[0].Message, Does.Contain("Slides 2, 7, 8, 9"));
 
             // Verify summary formatting for validate / screenshot
             var summaryLine = IssuesSummary.FormatLine(issues, path);
             Assert.That(summaryLine, Does.StartWith("[issues] 7 issue(s) found (Format: 7)."));
             Assert.That(summaryLine, Does.Contain("(x6)"));
-            Assert.That(summaryLine, Does.Contain("Slides 1, 2, 7, 8, 9, 10"));
+            Assert.That(summaryLine, Does.Contain("Slides 2, 7, 8, 9"));
         }
         finally
         {
@@ -491,7 +578,29 @@ public class PowerPointQualityIssuesTests
         ));
     }
 
-    private static void AddP159MorphTransition(SlidePart slidePart)
+    private static void AppendOutlinedCard(SlidePart slidePart, string name, long x, long y, long w, long h, string borderHex, string text)
+    {
+        var tree = slidePart.Slide!.CommonSlideData!.ShapeTree!;
+        tree.Append(new Shape(
+            new NonVisualShapeProperties(
+                new NonVisualDrawingProperties { Id = NextShapeId(slidePart), Name = name },
+                new NonVisualShapeDrawingProperties(),
+                new ApplicationNonVisualDrawingProperties()),
+            new ShapeProperties(
+                new Drawing.Transform2D(
+                    new Drawing.Offset { X = x, Y = y },
+                    new Drawing.Extents { Cx = w, Cy = h }),
+                new Drawing.PresetGeometry(new Drawing.AdjustValueList()) { Preset = Drawing.ShapeTypeValues.RoundRectangle },
+                new Drawing.NoFill(),
+                new Drawing.Outline(new Drawing.SolidFill(new Drawing.RgbColorModelHex { Val = borderHex })) { Width = 19050 }),
+            new TextBody(
+                new Drawing.BodyProperties(),
+                new Drawing.ListStyle(),
+                new Drawing.Paragraph(new Drawing.Run(new Drawing.Text(text))))
+        ));
+    }
+
+    private static void AddP159MorphTransition(SlidePart slidePart, string option = "byObject")
     {
         const string mcNs = "http://schemas.openxmlformats.org/markup-compatibility/2006";
         const string pNs = "http://schemas.openxmlformats.org/presentationml/2006/main";
@@ -501,7 +610,7 @@ public class PowerPointQualityIssuesTests
         var choice = new AlternateContentChoice { Requires = "p159" };
         choice.AddNamespaceDeclaration("p159", p159Ns);
         var morph = new OpenXmlUnknownElement("p159", "morph", p159Ns);
-        morph.SetAttribute(new OpenXmlAttribute("", "option", "", "byObject"));
+        morph.SetAttribute(new OpenXmlAttribute("", "option", "", option));
         var trans = new Transition(morph);
         choice.Append(trans);
         var fallback = new AlternateContentFallback(new Transition(new FadeTransition()));

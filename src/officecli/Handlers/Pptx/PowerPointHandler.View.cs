@@ -531,17 +531,20 @@ public partial class PowerPointHandler
         long slideW = (long)(slideSize?.Cx?.Value ?? 12192000);
         long slideH = (long)(slideSize?.Cy?.Value ?? 6858000);
 
-        bool ShouldScan(string subtype, IssueType bucket)
-        {
-            if (issueType == null) return true;
-            var req = issueType.ToLowerInvariant();
-            if (bucket == IssueType.Format && req is "format" or "f") return true;
-            if (bucket == IssueType.Content && req is "content" or "c") return true;
-            if (bucket == IssueType.Structure && req is "structure" or "s") return true;
-            return string.Equals(issueType, subtype, StringComparison.OrdinalIgnoreCase);
-        }
-
+        var collector = new Core.IssueCollector(issueType, limit);
         var slideParts = GetSlideParts().ToList();
+
+        bool needPerSlideLoop = !collector.HasFilter
+            || collector.ShouldScanBucket(IssueType.Format)
+            || collector.ShouldScanBucket(IssueType.Content)
+            || collector.ShouldScanBucket(IssueType.Structure)
+            || collector.ShouldScan(Core.IssueSubtypes.BrokenPartRef)
+            || collector.ShouldScan(Core.IssueSubtypes.LowContrast)
+            || collector.ShouldScan(Core.IssueSubtypes.PresetAdjustRefused)
+            || collector.ShouldScan(Core.IssueSubtypes.PictureAspectDistorted)
+            || collector.ShouldScan(Core.IssueSubtypes.SlideFieldNotEvaluated);
+
+        if (needPerSlideLoop)
         foreach (var slidePart in slideParts)
         {
             slideNum++;
@@ -1174,54 +1177,54 @@ public partial class PowerPointHandler
             if (issueType == null && limit.HasValue && issues.Count >= limit.Value) break;
         }
 
-        // Cross-slide static morph check: flag slides declaring transition=morph
-        // that lack any matching !!-named shape pair with meaningful motion/scale/rotation.
-        if (ShouldScan(Core.IssueSubtypes.StaticMorphTransition, IssueType.Format)
-            && (issueType != null || !limit.HasValue || issues.Count < limit.Value))
+        foreach (var issue in issues)
         {
-            CheckStaticMorphTransitions(slideParts, ref issueNum, issues, issueType == null ? limit : null);
+            collector.TryAdd(issue);
+            if (collector.IsFull) break;
         }
 
-        // Deck-level text-only ("whiteboard") slide check: flag when >25% and >=2
-        // slides contain only unfilled text boxes without visual elements.
-        if (ShouldScan(Core.IssueSubtypes.TextOnlySlide, IssueType.Format)
-            && (issueType != null || !limit.HasValue || issues.Count < limit.Value))
+        // Cross-slide static morph check: flag slides declaring by-object transition=morph
+        // that lack any matched shape pair with meaningful motion/scale/rotation.
+        if (collector.ShouldScan(Core.IssueSubtypes.StaticMorphTransition))
         {
-            CheckTextOnlySlides(slideParts, slideW, slideH, ref issueNum, issues);
+            CheckStaticMorphTransitions(slideParts, ref issueNum, collector);
         }
 
-        // Subtype / type filter. pptx previously ignored issueType entirely.
-        // Accept both broad bucket (format/content/structure) and specific
-        // subtype identifiers.
-        if (issueType != null)
+        // Deck-level text-only ("whiteboard") slide check: gentle Info hint when
+        // >50% of body slides (excluding cover/closing) and >=2 slides lack visual elements.
+        if (collector.ShouldScan(Core.IssueSubtypes.TextOnlySlide))
         {
-            var bucket = issueType.ToLowerInvariant() switch
-            {
-                "format" or "f" => IssueType.Format,
-                "content" or "c" => IssueType.Content,
-                "structure" or "s" => IssueType.Structure,
-                _ => (IssueType?)null
-            };
-            if (bucket.HasValue)
-                issues = issues.Where(i => i.Type == bucket.Value).ToList();
-            else
-                issues = issues.Where(i => string.Equals(i.Subtype, issueType, StringComparison.OrdinalIgnoreCase)).ToList();
+            CheckTextOnlySlides(slideParts, slideW, slideH, ref issueNum, collector);
         }
 
-        if (limit.HasValue && issues.Count > limit.Value)
-            issues = issues.Take(limit.Value).ToList();
-
-        return issues;
+        return collector.Issues;
     }
 
     private readonly record struct MorphShapeGeom(double X, double Y, double W, double H, double RotDeg);
 
-    private readonly record struct GroupCoordMap(double OffX, double OffY, double ScaleX, double ScaleY, double RotDeg)
+    /// <summary>
+    /// 2D affine coordinate map for nested PowerPoint <c>&lt;p:grpSp&gt;</c>
+    /// transforms, including group-level rotation around the group center.
+    /// </summary>
+    private readonly record struct GroupCoordMap(
+        double M11, double M12,
+        double M21, double M22,
+        double Tx, double Ty,
+        double ScaleX, double ScaleY,
+        double RotDeg)
     {
-        public static GroupCoordMap Identity => new(0, 0, 1.0, 1.0, 0);
+        public static GroupCoordMap Identity => new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0);
 
         public (double X, double Y, double W, double H, double RotDeg) Apply(long x, long y, long w, long h, double rotDeg)
-            => (OffX + x * ScaleX, OffY + y * ScaleY, w * ScaleX, h * ScaleY, RotDeg + rotDeg);
+        {
+            double cx = x + w * 0.5;
+            double cy = y + h * 0.5;
+            double nx = M11 * cx + M12 * cy + Tx;
+            double ny = M21 * cx + M22 * cy + Ty;
+            double nw = w * ScaleX;
+            double nh = h * ScaleY;
+            return (nx - nw * 0.5, ny - nh * 0.5, nw, nh, RotDeg + rotDeg);
+        }
     }
 
     private static GroupCoordMap ComposeGroupMap(GroupCoordMap parent, Drawing.TransformGroup? tg)
@@ -1240,36 +1243,81 @@ public partial class PowerPointHandler
         double sy = (double)tg.Extents.Cy.Value / ch;
         double gx = tg.Offset.X.Value;
         double gy = tg.Offset.Y.Value;
+        double gw = tg.Extents.Cx.Value;
+        double gh = tg.Extents.Cy.Value;
         double cx = tg.ChildOffset.X.Value;
         double cy = tg.ChildOffset.Y.Value;
         double gRot = (tg.Rotation?.Value ?? 0) / 60000.0;
 
+        // Child local -> group unrotated: x' = gx + (x - cx)*sx, y' = gy + (y - cy)*sy
+        // Then rotate around group center (gcx, gcy) by gRot.
+        double rad = gRot * Math.PI / 180.0;
+        double cos = Math.Cos(rad);
+        double sin = Math.Sin(rad);
+        double gcx = gx + gw * 0.5;
+        double gcy = gy + gh * 0.5;
+
+        double dx = gx - cx * sx - gcx;
+        double dy = gy - cy * sy - gcy;
+
+        double l11 = cos * sx;
+        double l12 = -sin * sy;
+        double l21 = sin * sx;
+        double l22 = cos * sy;
+        double ltx = cos * dx - sin * dy + gcx;
+        double lty = sin * dx + cos * dy + gcy;
+
         return new GroupCoordMap(
-            OffX: parent.OffX + (gx - cx * sx) * parent.ScaleX,
-            OffY: parent.OffY + (gy - cy * sy) * parent.ScaleY,
+            M11: parent.M11 * l11 + parent.M12 * l21,
+            M12: parent.M11 * l12 + parent.M12 * l22,
+            M21: parent.M21 * l11 + parent.M22 * l21,
+            M22: parent.M21 * l12 + parent.M22 * l22,
+            Tx: parent.M11 * ltx + parent.M12 * lty + parent.Tx,
+            Ty: parent.M21 * ltx + parent.M22 * lty + parent.Ty,
             ScaleX: parent.ScaleX * sx,
             ScaleY: parent.ScaleY * sy,
             RotDeg: parent.RotDeg + gRot);
     }
 
-    private static bool HasMorphTransition(Slide slide)
+    private static bool TryGetMorphTransitionOption(Slide slide, out string option)
     {
+        option = "byObject";
         foreach (var child in slide.ChildElements)
         {
-            if (child.LocalName == "transition"
-                && child.Descendants().Any(d => d.LocalName == "morph"))
+            OpenXmlElement? morph = null;
+            if (child.LocalName == "transition")
+            {
+                morph = child.Descendants().FirstOrDefault(d => d.LocalName == "morph");
+            }
+            else if (child.LocalName == "AlternateContent")
+            {
+                morph = child.Descendants()
+                    .Where(d => d.LocalName == "transition")
+                    .SelectMany(t => t.Descendants())
+                    .FirstOrDefault(m => m.LocalName == "morph");
+            }
+
+            if (morph != null)
+            {
+                var optAttr = morph.GetAttributes()
+                    .FirstOrDefault(a => string.Equals(a.LocalName, "option", StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrWhiteSpace(optAttr.Value))
+                    option = optAttr.Value.Trim();
                 return true;
-            if (child.LocalName == "AlternateContent"
-                && child.Descendants().Any(d => d.LocalName == "transition"
-                    && d.Descendants().Any(m => m.LocalName == "morph")))
-                return true;
+            }
         }
         return false;
     }
 
-    private static Dictionary<string, List<MorphShapeGeom>> CollectMorphShapes(Slide slide)
+    private sealed class MorphSlideShapes
     {
-        var result = new Dictionary<string, List<MorphShapeGeom>>(StringComparer.Ordinal);
+        public Dictionary<string, List<MorphShapeGeom>> ExplicitBangPairs { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<MorphShapeGeom>> NativeKeyPairs { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static MorphSlideShapes CollectMorphShapes(Slide slide)
+    {
+        var result = new MorphSlideShapes();
         var shapeTree = slide.CommonSlideData?.ShapeTree;
         if (shapeTree == null) return result;
         CollectMorphShapesRecursive(shapeTree, GroupCoordMap.Identity, result);
@@ -1279,17 +1327,30 @@ public partial class PowerPointHandler
     private static void CollectMorphShapesRecursive(
         OpenXmlElement container,
         GroupCoordMap map,
-        Dictionary<string, List<MorphShapeGeom>> result)
+        MorphSlideShapes result)
     {
-        static void AddGeom(Dictionary<string, List<MorphShapeGeom>> dict, string? name, MorphShapeGeom geom)
+        static void AddGeom(Dictionary<string, List<MorphShapeGeom>> dict, string? key, MorphShapeGeom geom)
         {
-            if (string.IsNullOrEmpty(name) || !name.StartsWith("!!", StringComparison.Ordinal)) return;
-            if (!dict.TryGetValue(name, out var list))
+            if (string.IsNullOrWhiteSpace(key)) return;
+            if (!dict.TryGetValue(key, out var list))
             {
                 list = new List<MorphShapeGeom>();
-                dict[name] = list;
+                dict[key] = list;
             }
             list.Add(geom);
+        }
+
+        static void RecordShape(MorphSlideShapes target, string? name, string? text, MorphShapeGeom geom)
+        {
+            if (!string.IsNullOrEmpty(name) && name.StartsWith("!!", StringComparison.Ordinal))
+            {
+                AddGeom(target.ExplicitBangPairs, name, geom);
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(name))
+                AddGeom(target.NativeKeyPairs, "name:" + name.Trim(), geom);
+            if (!string.IsNullOrWhiteSpace(text))
+                AddGeom(target.NativeKeyPairs, "text:" + text.Trim(), geom);
         }
 
         foreach (var child in container.ChildElements)
@@ -1307,36 +1368,33 @@ public partial class PowerPointHandler
                 case Shape sp:
                 {
                     var name = sp.NonVisualShapeProperties?.NonVisualDrawingProperties?.Name?.Value;
-                    if (!string.IsNullOrEmpty(name) && name.StartsWith("!!", StringComparison.Ordinal)
-                        && TryBox(sp.ShapeProperties?.Transform2D, out var x, out var y, out var w, out var h))
+                    if (TryBox(sp.ShapeProperties?.Transform2D, out var x, out var y, out var w, out var h))
                     {
                         double rot = (sp.ShapeProperties?.Transform2D?.Rotation?.Value ?? 0) / 60000.0;
                         var t = map.Apply(x, y, w, h, rot);
-                        AddGeom(result, name, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
+                        RecordShape(result, name, GetShapeText(sp), new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
                     }
                     break;
                 }
                 case Picture pic:
                 {
                     var name = pic.NonVisualPictureProperties?.NonVisualDrawingProperties?.Name?.Value;
-                    if (!string.IsNullOrEmpty(name) && name.StartsWith("!!", StringComparison.Ordinal)
-                        && TryBox(pic.ShapeProperties?.Transform2D, out var x, out var y, out var w, out var h))
+                    if (TryBox(pic.ShapeProperties?.Transform2D, out var x, out var y, out var w, out var h))
                     {
                         double rot = (pic.ShapeProperties?.Transform2D?.Rotation?.Value ?? 0) / 60000.0;
                         var t = map.Apply(x, y, w, h, rot);
-                        AddGeom(result, name, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
+                        RecordShape(result, name, null, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
                     }
                     break;
                 }
                 case ConnectionShape cx:
                 {
                     var name = cx.NonVisualConnectionShapeProperties?.NonVisualDrawingProperties?.Name?.Value;
-                    if (!string.IsNullOrEmpty(name) && name.StartsWith("!!", StringComparison.Ordinal)
-                        && TryBox(cx.ShapeProperties?.Transform2D, out var x, out var y, out var w, out var h))
+                    if (TryBox(cx.ShapeProperties?.Transform2D, out var x, out var y, out var w, out var h))
                     {
                         double rot = (cx.ShapeProperties?.Transform2D?.Rotation?.Value ?? 0) / 60000.0;
                         var t = map.Apply(x, y, w, h, rot);
-                        AddGeom(result, name, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
+                        RecordShape(result, name, null, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
                     }
                     break;
                 }
@@ -1344,13 +1402,12 @@ public partial class PowerPointHandler
                 {
                     var name = gf.NonVisualGraphicFrameProperties?.NonVisualDrawingProperties?.Name?.Value;
                     var xf = gf.Transform;
-                    if (!string.IsNullOrEmpty(name) && name.StartsWith("!!", StringComparison.Ordinal)
-                        && xf?.Offset?.X != null && xf.Offset.Y != null
+                    if (xf?.Offset?.X != null && xf.Offset.Y != null
                         && xf.Extents?.Cx != null && xf.Extents.Cy != null)
                     {
                         double rot = (xf.Rotation?.Value ?? 0) / 60000.0;
                         var t = map.Apply(xf.Offset.X.Value, xf.Offset.Y.Value, xf.Extents.Cx.Value, xf.Extents.Cy.Value, rot);
-                        AddGeom(result, name, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
+                        RecordShape(result, name, null, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
                     }
                     break;
                 }
@@ -1358,13 +1415,12 @@ public partial class PowerPointHandler
                 {
                     var name = grp.NonVisualGroupShapeProperties?.NonVisualDrawingProperties?.Name?.Value;
                     var tg = grp.GroupShapeProperties?.TransformGroup;
-                    if (!string.IsNullOrEmpty(name) && name.StartsWith("!!", StringComparison.Ordinal)
-                        && tg?.Offset?.X != null && tg.Offset.Y != null
+                    if (tg?.Offset?.X != null && tg.Offset.Y != null
                         && tg.Extents?.Cx != null && tg.Extents.Cy != null)
                     {
                         double rot = (tg.Rotation?.Value ?? 0) / 60000.0;
                         var t = map.Apply(tg.Offset.X.Value, tg.Offset.Y.Value, tg.Extents.Cx.Value, tg.Extents.Cy.Value, rot);
-                        AddGeom(result, name, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
+                        RecordShape(result, name, null, new MorphShapeGeom(t.X, t.Y, t.W, t.H, t.RotDeg));
                     }
                     var nextMap = ComposeGroupMap(map, tg);
                     CollectMorphShapesRecursive(grp, nextMap, result);
@@ -1392,23 +1448,48 @@ public partial class PowerPointHandler
         return false;
     }
 
+    private static bool HasAnyMovingPair(
+        Dictionary<string, List<MorphShapeGeom>> prevMap,
+        Dictionary<string, List<MorphShapeGeom>> currMap,
+        List<string>? matchedKeys = null)
+    {
+        foreach (var (key, currList) in currMap)
+        {
+            if (!prevMap.TryGetValue(key, out var prevList)) continue;
+            matchedKeys?.Add(key);
+            foreach (var p in prevList)
+            {
+                foreach (var c in currList)
+                {
+                    if (HasSignificantMorphDelta(p, c))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private void CheckStaticMorphTransitions(
         List<SlidePart> slideParts,
         ref int issueNum,
-        List<DocumentIssue> issues,
-        int? limit)
+        Core.IssueCollector collector)
     {
         if (slideParts.Count < 2) return;
 
-        Dictionary<string, List<MorphShapeGeom>>? prevMorphCache = null;
+        MorphSlideShapes? prevMorphCache = null;
         int prevCachedIndex = -1;
 
         for (int i = 1; i < slideParts.Count; i++)
         {
-            if (limit.HasValue && issues.Count >= limit.Value) break;
+            if (collector.IsFull) break;
 
             var currSlide = GetSlide(slideParts[i]);
-            if (!HasMorphTransition(currSlide)) continue;
+            if (!TryGetMorphTransitionOption(currSlide, out var morphOption)) continue;
+
+            // Text-level morph modes (byWord / byChar) animate text without requiring shape motion.
+            if (string.Equals(morphOption, "byWord", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(morphOption, "byChar", StringComparison.OrdinalIgnoreCase))
+                continue;
 
             var prevMorphs = prevCachedIndex == i - 1 && prevMorphCache != null
                 ? prevMorphCache
@@ -1417,26 +1498,21 @@ public partial class PowerPointHandler
             prevMorphCache = currMorphs;
             prevCachedIndex = i;
 
-            var matchedNames = new List<string>();
-            bool hasEffectiveMotion = false;
+            var matchedBangNames = new List<string>();
+            bool hasEffectiveMotion = HasAnyMovingPair(
+                prevMorphs.ExplicitBangPairs,
+                currMorphs.ExplicitBangPairs,
+                matchedBangNames);
 
-            foreach (var (name, currList) in currMorphs)
+            // When neither slide uses !! naming conventions, PowerPoint still morphs
+            // natively matched shapes (e.g. duplicated slides with moved/resized objects).
+            if (!hasEffectiveMotion
+                && prevMorphs.ExplicitBangPairs.Count == 0
+                && currMorphs.ExplicitBangPairs.Count == 0)
             {
-                if (!prevMorphs.TryGetValue(name, out var prevList)) continue;
-                matchedNames.Add(name);
-                foreach (var p in prevList)
-                {
-                    foreach (var c in currList)
-                    {
-                        if (HasSignificantMorphDelta(p, c))
-                        {
-                            hasEffectiveMotion = true;
-                            break;
-                        }
-                    }
-                    if (hasEffectiveMotion) break;
-                }
-                if (hasEffectiveMotion) break;
+                hasEffectiveMotion = HasAnyMovingPair(
+                    prevMorphs.NativeKeyPairs,
+                    currMorphs.NativeKeyPairs);
             }
 
             if (!hasEffectiveMotion)
@@ -1445,20 +1521,20 @@ public partial class PowerPointHandler
                 int currNum = i + 1;
                 string message;
                 string context;
-                if (matchedNames.Count == 0)
+                if (matchedBangNames.Count == 0)
                 {
-                    message = $"Slide {prevNum}->{currNum} has transition=morph with no matching !!-named shape pairs";
-                    context = $"Slide {prevNum}->{currNum} transition=morph (0 matched !! shapes)";
+                    message = $"Slide {prevNum}->{currNum} has transition=morph with no matching moving shape pairs";
+                    context = $"Slide {prevNum}->{currNum} transition=morph (0 moving matched shapes)";
                 }
                 else
                 {
-                    var namesStr = string.Join(", ", matchedNames.Take(3));
-                    if (matchedNames.Count > 3) namesStr += $" (+{matchedNames.Count - 3} more)";
+                    var namesStr = string.Join(", ", matchedBangNames.Take(3));
+                    if (matchedBangNames.Count > 3) namesStr += $" (+{matchedBangNames.Count - 3} more)";
                     message = $"Slide {prevNum}->{currNum} has transition=morph with static !!-named shapes ({namesStr}) — no move/resize/rotate";
                     context = $"Slide {prevNum}->{currNum} transition=morph (static: {namesStr})";
                 }
 
-                issues.Add(new DocumentIssue
+                collector.TryAdd(new DocumentIssue
                 {
                     Id = $"M{++issueNum}",
                     Type = IssueType.Format,
@@ -1494,6 +1570,57 @@ public partial class PowerPointHandler
         return false;
     }
 
+    private static bool HasVisibleShapeBorder(Shape shape)
+    {
+        var ln = shape.ShapeProperties?.GetFirstChild<Drawing.Outline>();
+        if (ln != null)
+        {
+            if (ln.GetFirstChild<Drawing.NoFill>() != null) return false;
+            var solid = ln.GetFirstChild<Drawing.SolidFill>();
+            if (solid != null)
+            {
+                var alpha = solid.Descendants<Drawing.Alpha>().FirstOrDefault()?.Val?.Value;
+                return !alpha.HasValue || alpha.Value > 0;
+            }
+            if (ln.GetFirstChild<Drawing.GradientFill>() != null) return true;
+            if (ln.GetFirstChild<Drawing.PatternFill>() != null) return true;
+        }
+        var lnRefIdx = shape.ShapeStyle?.LineReference?.Index?.Value;
+        if (lnRefIdx.HasValue && lnRefIdx.Value > 0) return true;
+        return false;
+    }
+
+    private static bool IsLineOrDividerPreset(Shape shape)
+    {
+        var preset = shape.ShapeProperties?.GetFirstChild<Drawing.PresetGeometry>()?.Preset?.Value;
+        if (!preset.HasValue) return false;
+        return preset.Value == Drawing.ShapeTypeValues.Line
+            || preset.Value == Drawing.ShapeTypeValues.StraightConnector1
+            || preset.Value == Drawing.ShapeTypeValues.RightArrow
+            || preset.Value == Drawing.ShapeTypeValues.LeftArrow
+            || preset.Value == Drawing.ShapeTypeValues.DownArrow
+            || preset.Value == Drawing.ShapeTypeValues.UpArrow;
+    }
+
+    private static bool BackgroundHasVisual(Background? bg)
+    {
+        var bgPr = bg?.BackgroundProperties;
+        if (bgPr == null) return false;
+        if (bgPr.GetFirstChild<Drawing.BlipFill>() != null) return true;
+        if (bgPr.GetFirstChild<Drawing.GradientFill>() != null) return true;
+        if (bgPr.GetFirstChild<Drawing.PatternFill>() != null) return true;
+        return false;
+    }
+
+    private bool SlideHasVisualBackground(SlidePart slidePart)
+    {
+        if (BackgroundHasVisual(GetSlide(slidePart).CommonSlideData?.Background))
+            return true;
+        if (BackgroundHasVisual(slidePart.SlideLayoutPart?.SlideLayout?.CommonSlideData?.Background))
+            return true;
+        return false;
+    }
+
     private static bool SlideHasVisualElement(
         OpenXmlElement container,
         GroupCoordMap map,
@@ -1501,7 +1628,8 @@ public partial class PowerPointHandler
         long slideH,
         out bool hasAnyText)
     {
-        const double MinFilledShapeAreaCm2 = 2.0;
+        const double MinVisualShapeAreaCm2 = 2.0;
+        const double MinDividerLenCm = 2.0;
         hasAnyText = false;
         bool hasVisual = false;
 
@@ -1585,19 +1713,28 @@ public partial class PowerPointHandler
                     if (!hasAnyText && !string.IsNullOrWhiteSpace(GetShapeText(sp)))
                         hasAnyText = true;
 
-                    if (!hasVisual && HasVisibleShapeFill(sp)
-                        && TryBox(sp.ShapeProperties?.Transform2D, out var sx, out var sy, out var sw, out var sh))
+                    if (!hasVisual && TryBox(sp.ShapeProperties?.Transform2D, out var sx, out var sy, out var sw, out var sh))
                     {
-                        var t = map.Apply(sx, sy, sw, sh, 0);
-                        double ix1 = Math.Max(0.0, t.X);
-                        double iy1 = Math.Max(0.0, t.Y);
-                        double ix2 = Math.Min((double)slideW, t.X + t.W);
-                        double iy2 = Math.Min((double)slideH, t.Y + t.H);
-                        if (ix2 > ix1 && iy2 > iy1)
+                        bool hasFill = HasVisibleShapeFill(sp);
+                        bool hasBorder = HasVisibleShapeBorder(sp);
+                        if (hasFill || hasBorder)
                         {
-                            double areaCm2 = ((ix2 - ix1) / 360000.0) * ((iy2 - iy1) / 360000.0);
-                            if (areaCm2 >= MinFilledShapeAreaCm2 - 1e-9)
+                            var t = map.Apply(sx, sy, sw, sh, 0);
+                            double ix1 = Math.Max(0.0, t.X);
+                            double iy1 = Math.Max(0.0, t.Y);
+                            double ix2 = Math.Min((double)slideW, t.X + t.W);
+                            double iy2 = Math.Min((double)slideH, t.Y + t.H);
+                            double wCm = Math.Max(0.0, ix2 - ix1) / 360000.0;
+                            double hCm = Math.Max(0.0, iy2 - iy1) / 360000.0;
+                            if (wCm * hCm >= MinVisualShapeAreaCm2 - 1e-9)
+                            {
                                 hasVisual = true;
+                            }
+                            else if (hasBorder && IsLineOrDividerPreset(sp)
+                                && Math.Sqrt(wCm * wCm + hCm * hCm) >= MinDividerLenCm - 1e-9)
+                            {
+                                hasVisual = true;
+                            }
                         }
                     }
                     break;
@@ -1613,37 +1750,44 @@ public partial class PowerPointHandler
         long slideW,
         long slideH,
         ref int issueNum,
-        List<DocumentIssue> issues)
+        Core.IssueCollector collector)
     {
         int totalSlides = slideParts.Count;
-        if (totalSlides < 2) return;
+        if (totalSlides < 3) return;
 
-        var textOnlySlides = new List<int>();
-        for (int i = 0; i < totalSlides; i++)
+        // Exclude Slide 1 (cover) and the last slide (closing/Q&A) so minimalist
+        // title/closing slides never trigger false positives.
+        int bodyStart = 1;
+        int bodyEnd = totalSlides - 1;
+        int bodyCount = bodyEnd - bodyStart;
+        if (bodyCount < 2) return;
+
+        var textOnlyBodySlides = new List<int>();
+        for (int i = bodyStart; i < bodyEnd; i++)
         {
+            if (SlideHasVisualBackground(slideParts[i])) continue;
             var shapeTree = GetSlide(slideParts[i]).CommonSlideData?.ShapeTree;
             if (shapeTree == null) continue;
             bool hasVisual = SlideHasVisualElement(shapeTree, GroupCoordMap.Identity, slideW, slideH, out bool hasAnyText);
             if (!hasVisual && hasAnyText)
-                textOnlySlides.Add(i + 1);
+                textOnlyBodySlides.Add(i + 1);
         }
 
-        // Flag when plain-text slides exceed 25% of the deck AND at least 2 slides
-        // (avoids false positives on decks with only a minimalist cover/closing slide).
-        if (textOnlySlides.Count >= 2 && textOnlySlides.Count * 4 > totalSlides)
+        // Conservative threshold: >=50% of body slides AND at least 2 body slides.
+        if (textOnlyBodySlides.Count >= 2 && textOnlyBodySlides.Count * 2 >= bodyCount)
         {
-            var slideList = string.Join(", ", textOnlySlides);
-            int pct = (int)Math.Round(100.0 * textOnlySlides.Count / totalSlides);
-            issues.Add(new DocumentIssue
+            var slideList = string.Join(", ", textOnlyBodySlides);
+            int pct = (int)Math.Round(100.0 * textOnlyBodySlides.Count / bodyCount);
+            collector.TryAdd(new DocumentIssue
             {
                 Id = $"L{++issueNum}",
                 Type = IssueType.Format,
                 Subtype = Core.IssueSubtypes.TextOnlySlide,
-                Severity = IssueSeverity.Warning,
+                Severity = IssueSeverity.Info,
                 Path = "/slides",
-                Message = $"Text-only slides ({textOnlySlides.Count}/{totalSlides}, {pct}%): Slides {slideList} lack visual elements",
+                Message = $"Text-only body slides ({textOnlyBodySlides.Count}/{bodyCount}, {pct}%): Slides {slideList} lack visual elements",
                 Context = $"Slides {slideList}",
-                Suggestion = "Add visual blocks (filled cards/shapes >=2cm², charts, tables, images, or connectors) to replace plain whiteboard text layouts."
+                Suggestion = "Consider adding visual blocks (filled/bordered cards >=2cm², charts, tables, images, or dividers) to break up plain text layouts."
             });
         }
     }
