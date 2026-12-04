@@ -41,6 +41,16 @@ public partial class ExcelHandler
         string Context,
         string Suggestion);
 
+    private sealed record RawPrecisionHit(
+        string SheetName,
+        string Col,
+        int Row,
+        string CellRef,
+        string Exact,
+        string Shown,
+        int SigDigits,
+        string Suggestion);
+
     private List<GeneralPrecisionFinding> CheckAllGeneralPrecisionLoss(int? limit = null)
     {
         var findings = new List<GeneralPrecisionFinding>();
@@ -57,6 +67,7 @@ public partial class ExcelHandler
 
         foreach (var (sheetName, part) in GetWorksheets(_doc))
         {
+            if (limit.HasValue && findings.Count >= limit.Value) break;
             // A hidden sheet has no delivered visual surface.
             if (IsSheetHidden(sheetName)) continue;
             var ws = part.Worksheet;
@@ -68,6 +79,9 @@ public partial class ExcelHandler
             var evaluator = new Core.FormulaEvaluator(sheetData, _doc.WorkbookPart);
             var hiddenCols = GetHiddenColumns(ws);
             var columnStyles = GetColumnStyleIndexes(ws);
+
+            var hitsByCol = new Dictionary<string, List<RawPrecisionHit>>(StringComparer.OrdinalIgnoreCase);
+            var colOrder = new List<string>();
 
             foreach (var row in sheetData.Elements<Row>()
                          .OrderBy(row => row.RowIndex?.Value ?? uint.MaxValue))
@@ -84,7 +98,7 @@ public partial class ExcelHandler
                     var cellRef = cell.CellReference?.Value;
                     if (string.IsNullOrEmpty(cellRef)) continue;
 
-                    var (startCol, _) = ParseCellReference(cellRef);
+                    var (startCol, parsedRow) = ParseCellReference(cellRef);
                     int startColIdx = ColumnNameToIndex(startCol);
                     if (hiddenCols.Contains(startColIdx)) continue;
 
@@ -109,13 +123,53 @@ public partial class ExcelHandler
                         continue;
 
                     var shown = FormatAsGeneral(value);
-                    findings.Add(new GeneralPrecisionFinding(
-                        $"/{sheetName}/{cellRef}",
-                        $"General precision loss: {sigDigits} significant digits stored, "
-                            + $"Excel displays '{shown}' (General caps at {GeneralSignificantDigitCap})",
-                        $"stored={exact} displayed={shown}; widening the column does not change this",
+                    var colKey = startCol.ToUpperInvariant();
+                    if (!hitsByCol.TryGetValue(colKey, out var colList))
+                    {
+                        colList = new List<RawPrecisionHit>();
+                        hitsByCol[colKey] = colList;
+                        colOrder.Add(colKey);
+                    }
+                    colList.Add(new RawPrecisionHit(
+                        sheetName,
+                        colKey,
+                        parsedRow > 0 ? parsedRow : rowIndex,
+                        cellRef,
+                        exact,
+                        shown,
+                        sigDigits,
                         SuggestFormat(value, sigDigits)));
-                    if (limit.HasValue && findings.Count >= limit.Value) return findings;
+                }
+            }
+
+            // Emit single-cell findings as-is; aggregate multi-cell findings per
+            // (sheet, column) into a single range report so callers fix the whole
+            // column in one pass instead of hitting limit truncation.
+            foreach (var colKey in colOrder)
+            {
+                if (limit.HasValue && findings.Count >= limit.Value) return findings;
+                var list = hitsByCol[colKey];
+                if (list.Count == 1)
+                {
+                    var h = list[0];
+                    findings.Add(new GeneralPrecisionFinding(
+                        $"/{h.SheetName}/{h.CellRef}",
+                        $"General precision loss: {h.SigDigits} significant digits stored, "
+                            + $"Excel displays '{h.Shown}' (General caps at {GeneralSignificantDigitCap})",
+                        $"stored={h.Exact} displayed={h.Shown}; widening the column does not change this",
+                        h.Suggestion));
+                }
+                else
+                {
+                    var first = list[0];
+                    var last = list[^1];
+                    var range = $"{first.Col}{first.Row}:{last.Col}{last.Row}";
+                    findings.Add(new GeneralPrecisionFinding(
+                        $"/{first.SheetName}/{range}",
+                        $"General precision loss ({list.Count} cells in {first.SheetName}!{range}): "
+                            + $"e.g. {first.CellRef} stores {first.SigDigits} significant digits, Excel displays '{first.Shown}'",
+                        $"range={first.SheetName}!{range} count={list.Count} sample={first.CellRef}({first.Exact} -> {first.Shown})",
+                        first.Suggestion));
                 }
             }
         }
