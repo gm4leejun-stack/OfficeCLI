@@ -9,6 +9,13 @@ namespace OfficeCli.Core;
 /// resident server (ResidentServer.ExecuteView) reject typos identically
 /// and the cross-handler protocol documentation cannot drift from what the
 /// validator actually accepts.
+///
+/// Inclusion bar (see AGENTS.md / CONTRIBUTING.md):
+/// 1. Default subtypes must target universal, objective defects with near-zero
+///    false positives.
+/// 2. Aesthetic/layout heuristics must be restrained (conservative thresholds,
+///    gentle Info/Warning severity, or registered in <see cref="OptInSubtypes"/>).
+/// 3. Never add task-specific or single-scenario business rules here.
 /// </summary>
 public static class IssueSubtypes
 {
@@ -71,6 +78,20 @@ public static class IssueSubtypes
     /// accepts all three, so <c>validate</c> passes. Structure bucket, Error.</summary>
     public const string PresetAdjustRefused = "preset_adjust_refused";
 
+    /// <summary>pptx-only: Slide N (N &gt;= 2) declares a PowerPoint Morph
+    /// transition (<c>morph</c> inside <c>&lt;p:transition&gt;</c>), yet Slide N-1
+    /// and Slide N share no <c>!!</c>-prefixed shape pair with meaningful
+    /// geometric motion (position delta &gt;= 2cm, size change &gt;= 20%, or
+    /// rotation delta &gt;= 10°), so playback degrades to a plain fade.
+    /// Format bucket, Warning.</summary>
+    public const string StaticMorphTransition = "static_morph_transition";
+
+    /// <summary>pptx-only: an excessive share of slides in the deck (&gt;25%
+    /// and at least 2 slides) contain only unfilled text boxes with no visual
+    /// elements (charts, tables, pictures, connectors, or on-canvas filled
+    /// shapes/cards &gt;= 2cm²). Format bucket, Warning.</summary>
+    public const string TextOnlySlide = "text_only_slide";
+
     /// <summary>docx: an inline picture sits in a paragraph whose effective
     /// line spacing is <c>lineRule="exact"</c> and shorter than the picture.
     /// Word clips the picture to the line height, so only a strip renders.</summary>
@@ -99,6 +120,7 @@ public static class IssueSubtypes
         FormulaNotEvaluated, FormulaCacheStale, FormulaRefMissingSheet, FormulaEvalError,
         FieldNotEvaluated, FieldCacheStale, PictureClippedByLineSpacing,
         SlideFieldNotEvaluated, NotesUnresolvedRid, LowContrast, PictureAspectDistorted, PresetAdjustRefused,
+        StaticMorphTransition, TextOnlySlide,
         ChartSeriesRefMissingSheet, ChartCacheStale, ChartOverlapsData, ChartOverlapsChart, ChartSeriesMissingTitle,
         DefinedNameBroken, DefinedNameTargetMissing,
         BrokenPartRef, NumericOverflow, GeneralPrecisionLoss,
@@ -122,7 +144,7 @@ public static class IssueSubtypes
             + "Opt-in only (request by exact name; not included in --type content): "
             + string.Join(", ", OptInSubtypes) + ". "
             + "Subtypes are format-specific — formula_* / chart_* / definedname_* / numeric_overflow apply to xlsx, "
-            + "field_* / picture_clipped_by_line_spacing to docx, slide_field_* / notes_unresolved_rid / broken_part_ref / low_contrast / picture_aspect_distorted / preset_adjust_refused to pptx; requesting a subtype that does not apply to "
+            + "field_* / picture_clipped_by_line_spacing to docx, slide_field_* / notes_unresolved_rid / broken_part_ref / low_contrast / picture_aspect_distorted / preset_adjust_refused / static_morph_transition / text_only_slide to pptx; requesting a subtype that does not apply to "
             + "the queried file returns count=0 (not an error). "
             + "All values are case-insensitive and surrounding whitespace is trimmed.";
     }
