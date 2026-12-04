@@ -570,6 +570,11 @@ public partial class ExcelHandler
                 // formula; Add doing neither left a bare <f> whose Get type
                 // diverged from the replayed file (String vs Error).
                 EnsureFullCalcOnLoad();
+                if (DeferFormulaEval)
+                {
+                    RecordDeferredFormula(cellWorksheet, cell, value.TrimStart('='));
+                }
+                else
                 {
                     var addEvalSd = GetSheet(cellWorksheet).GetFirstChild<SheetData>();
                     if (addEvalSd != null)

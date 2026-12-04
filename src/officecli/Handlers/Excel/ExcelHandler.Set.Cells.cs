@@ -360,7 +360,11 @@ public partial class ExcelHandler
                     // cache that wrong value; leave the cache empty instead so the
                     // persist-time RefreshStaleFormulaCaches sweep fills it once the
                     // referenced sheet's data exists. Mirrors the import path.
-                    if (!FormulaReferencesMissingSheet(value.TrimStart('=')))
+                    if (DeferFormulaEval)
+                    {
+                        RecordDeferredFormula(worksheet, cell, value.TrimStart('='));
+                    }
+                    else if (!FormulaReferencesMissingSheet(value.TrimStart('=')))
                     {
                         var evalSheetData = GetSheet(worksheet).GetFirstChild<SheetData>();
                         var evaluator = new Core.FormulaEvaluator(evalSheetData!, _doc.WorkbookPart);

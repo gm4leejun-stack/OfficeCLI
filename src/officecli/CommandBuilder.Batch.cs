@@ -77,6 +77,11 @@ static partial class CommandBuilder
             var (absIds, numIds) = numWord.GetNumberingDefinitionIds();
             OfficeCli.Core.BatchCompat.RemapNumberingIds(items, absIds, numIds);
         }
+        var xlBatch = handler as OfficeCli.Handlers.ExcelHandler;
+        bool prevDeferFormula = xlBatch?.DeferFormulaEval ?? false;
+        if (xlBatch != null) xlBatch.DeferFormulaEval = true;
+        try
+        {
         for (int bi = 0; bi < items.Count; bi++)
         {
             var item = items[bi];
@@ -153,6 +158,16 @@ static partial class CommandBuilder
                 if (toks is { Count: > 0 })
                     foreach (var t in toks)
                         if (!unrecognizedLatex.Contains(t)) unrecognizedLatex.Add(t);
+            }
+        }
+        }
+        finally
+        {
+            if (xlBatch != null)
+            {
+                xlBatch.DeferFormulaEval = prevDeferFormula;
+                if (!prevDeferFormula)
+                    xlBatch.FlushDeferredBatchFormulas();
             }
         }
         return results;

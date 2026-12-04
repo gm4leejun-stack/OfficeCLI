@@ -146,4 +146,79 @@ public class ExcelPrecisionAndRefreshTests
             try { Directory.Delete(tmpDir, true); } catch { }
         }
     }
+
+    [Test]
+    public void CrossSheetFormulaBatch_UsesSharedEvalSession_CompletesFastAndCachesValues()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"officecli-xlsx-batch-perf-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var path = Path.Combine(tmpDir, "cross_sheet.xlsx");
+            using (var doc = SpreadsheetDocument.Create(path, SpreadsheetDocumentType.Workbook))
+            {
+                var wbPart = doc.AddWorkbookPart();
+                wbPart.Workbook = new Workbook();
+                var sheets = wbPart.Workbook.AppendChild(new Sheets());
+
+                // Data sheet with 200 rows
+                var dataPart = wbPart.AddNewPart<WorksheetPart>();
+                var dataSd = new SheetData();
+                dataSd.Append(new Row(
+                    new Cell { CellReference = "A1", DataType = CellValues.InlineString, InlineString = new InlineString(new Text("Region")) },
+                    new Cell { CellReference = "B1", DataType = CellValues.InlineString, InlineString = new InlineString(new Text("Amount")) }
+                ) { RowIndex = 1 });
+                for (uint r = 2; r <= 201; r++)
+                {
+                    var region = (r % 2 == 0) ? "North" : "South";
+                    dataSd.Append(new Row(
+                        new Cell { CellReference = $"A{r}", DataType = CellValues.InlineString, InlineString = new InlineString(new Text(region)) },
+                        new Cell { CellReference = $"B{r}", CellValue = new CellValue("10") }
+                    ) { RowIndex = r });
+                }
+                dataPart.Worksheet = new Worksheet(dataSd);
+                sheets.Append(new Sheet { Id = wbPart.GetIdOfPart(dataPart), SheetId = 1U, Name = "Data" });
+
+                var sumPart = wbPart.AddNewPart<WorksheetPart>();
+                sumPart.Worksheet = new Worksheet(new SheetData());
+                sheets.Append(new Sheet { Id = wbPart.GetIdOfPart(sumPart), SheetId = 2U, Name = "Summary" });
+                wbPart.Workbook.Save();
+            }
+
+            // Batch-write 100 cross-sheet SUMIFS formulas in one pass
+            var items = new List<BatchItem>();
+            for (int r = 1; r <= 100; r++)
+            {
+                var target = (r % 2 == 0) ? "North" : "South";
+                items.Add(new BatchItem
+                {
+                    Command = "set",
+                    Path = $"/Summary/A{r}",
+                    Props = new Dictionary<string, string> { ["value"] = $"=SUMIFS(Data!$B$2:$B$201,Data!$A$2:$A$201,\"{target}\")" }
+                });
+            }
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using (var handler = new ExcelHandler(path, editable: true))
+            {
+                var results = CommandBuilder.ApplyBatchItems(handler, items, stopOnError: true, json: true);
+                Assert.That(results.All(r => r.Success), Is.True);
+                handler.Save();
+            }
+            sw.Stop();
+            Assert.That(sw.ElapsedMilliseconds, Is.LessThan(5000), $"100 cross-sheet SUMIFS batch took {sw.ElapsedMilliseconds}ms");
+
+            // Verify cached values were populated accurately (100 rows * 10 = 1000)
+            using (var verify = new ExcelHandler(path, editable: false))
+            {
+                Assert.That(verify.Get("/Summary/A1").Text, Is.EqualTo("1000"));
+                Assert.That(verify.Get("/Summary/A100").Text, Is.EqualTo("1000"));
+                Assert.That(verify.ViewAsIssues(IssueSubtypes.FormulaNotEvaluated), Is.Empty);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
 }

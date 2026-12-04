@@ -278,6 +278,62 @@ public partial class ExcelHandler
         if (omittedAny || budgetExhausted) EnsureFullCalcOnLoad();
     }
 
+    /// <summary>
+    /// When true (set during `batch` execution), per-cell formula writes in
+    /// Set/Add defer eager evaluation and queue into <see cref="_deferredBatchFormulas"/>,
+    /// then evaluate once at batch end under a SINGLE shared <see cref="Core.FormulaEvalSession"/>
+    /// (sharing RangeMemo / CellMemo / SheetEvaluators across all formulas) with a
+    /// bounded wall-clock budget so cross-sheet formula batches never freeze the
+    /// resident main pipe.
+    /// </summary>
+    internal bool DeferFormulaEval { get; set; }
+
+    private readonly List<(DocumentFormat.OpenXml.Packaging.WorksheetPart Part, Cell Cell, string Formula)> _deferredBatchFormulas = new();
+
+    internal void RecordDeferredFormula(DocumentFormat.OpenXml.Packaging.WorksheetPart wsPart, Cell cell, string formula)
+    {
+        cell.CellValue = null;
+        cell.DataType = null;
+        _deferredBatchFormulas.Add((wsPart, cell, formula));
+    }
+
+    internal void FlushDeferredBatchFormulas()
+    {
+        if (_deferredBatchFormulas.Count == 0) return;
+        var pending = _deferredBatchFormulas.ToList();
+        _deferredBatchFormulas.Clear();
+
+        var session = new Core.FormulaEvalSession();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var budget = SweepBudgetOverride ?? FormulaSweepBudget;
+        var sheetNamesByPart = GetWorksheets(_doc).ToDictionary(w => w.Part, w => w.Name);
+        var evaluators = new Dictionary<DocumentFormat.OpenXml.Packaging.WorksheetPart, Core.FormulaEvaluator>();
+
+        foreach (var (wsPart, cell, formula) in pending)
+        {
+            if (clock.Elapsed >= budget) break;
+            if (cell.Parent == null) continue; // removed later in the same batch
+            if (FormulaReferencesMissingSheet(formula)) continue;
+
+            if (!evaluators.TryGetValue(wsPart, out var evaluator))
+            {
+                var sd = GetSheet(wsPart).GetFirstChild<SheetData>();
+                if (sd == null) continue;
+                var sheetName = sheetNamesByPart.GetValueOrDefault(wsPart, "");
+                evaluator = new Core.FormulaEvaluator(sd, _doc.WorkbookPart, session, sheetName);
+                evaluators[wsPart] = evaluator;
+            }
+
+            var cellRef = cell.CellReference?.Value ?? "";
+            var report = evaluator.EvaluateForReport(formula, cellRef);
+            if (report.Status == Core.EvalReportStatus.Evaluated && report.Result != null)
+            {
+                WriteFormulaResultToCell(cell, report.Result);
+                _dirtyWorksheets.Add(wsPart);
+            }
+        }
+    }
+
     public sealed record FormulaRefreshSummary(
         int TotalFormulas,
         int Updated,
