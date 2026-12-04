@@ -1392,18 +1392,16 @@ public partial class WordHandler
                     var isList = pProps.NumberingProperties != null;
 
                     // Only flag if there's actual text and none of the skip conditions apply.
-                    // Two-character first-line indent is a CJK convention; keep it Warning
-                    // for CJK paragraphs and gentle Info for Latin/block-style paragraphs.
+                    // First-line indent is a stylistic convention (abstracts, keywords, block-style
+                    // reports, and form labels intentionally omit it), so keep it gentle Info.
                     if (!hasHanging && !hasHangingChars && !isCentered && !isList
                         && runs.Any(r => !string.IsNullOrWhiteSpace(GetRunText(r))))
                     {
-                        var paraText = GetParagraphText(para);
-                        bool hasCjk = paraText.Any(c => c is >= '\u4E00' and <= '\u9FFF');
                         collector.TryAdd(new DocumentIssue
                         {
                             Id = $"F{++issueNum}",
                             Type = IssueType.Format,
-                            Severity = hasCjk ? IssueSeverity.Warning : IssueSeverity.Info,
+                            Severity = IssueSeverity.Info,
                             Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}",
                             Message = "Body paragraph missing first-line indent",
                             Suggestion = "Set first-line indent to 2 characters"

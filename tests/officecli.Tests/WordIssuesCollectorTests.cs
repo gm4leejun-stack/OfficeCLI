@@ -76,7 +76,7 @@ public class WordIssuesCollectorTests
 
             Assert.That(indentIssues.Count, Is.EqualTo(2));
             Assert.That(indentIssues[0].Severity, Is.EqualTo(IssueSeverity.Info));
-            Assert.That(indentIssues[1].Severity, Is.EqualTo(IssueSeverity.Warning));
+            Assert.That(indentIssues[1].Severity, Is.EqualTo(IssueSeverity.Info));
         }
         finally
         {
