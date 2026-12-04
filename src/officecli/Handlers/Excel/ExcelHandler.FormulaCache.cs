@@ -278,6 +278,110 @@ public partial class ExcelHandler
         if (omittedAny || budgetExhausted) EnsureFullCalcOnLoad();
     }
 
+    public sealed record FormulaRefreshSummary(
+        int TotalFormulas,
+        int Updated,
+        int Unchanged,
+        int Skipped,
+        int Passes);
+
+    /// <summary>
+    /// Explicitly recompute and write back cached <c>&lt;v&gt;</c> values for all
+    /// evaluable formula cells across the workbook, running up to
+    /// <paramref name="maxPasses"/> convergence passes to resolve chained and
+    /// cross-sheet dependencies. Unsupported or erroring formulas are left
+    /// intact rather than overwritten or cleared.
+    /// </summary>
+    public FormulaRefreshSummary RefreshAllFormulaCaches(int maxPasses = 5)
+    {
+        if (maxPasses < 1) maxPasses = 1;
+        var worksheets = GetWorksheets(_doc).ToList();
+        var updatedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var evaluatedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allFormulaKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        int passesRun = 0;
+        for (int pass = 1; pass <= maxPasses; pass++)
+        {
+            passesRun = pass;
+            int passChanges = 0;
+            var session = new Core.FormulaEvalSession();
+
+            foreach (var (sheetName, wsPart) in worksheets)
+            {
+                var ws = GetSheet(wsPart);
+                var sheetData = ws.GetFirstChild<SheetData>();
+                if (sheetData == null) continue;
+
+                var evaluator = new Core.FormulaEvaluator(sheetData, _doc.WorkbookPart, session, sheetName);
+                bool sheetChanged = false;
+
+                foreach (var row in sheetData.Elements<Row>())
+                {
+                    foreach (var cell in row.Elements<Cell>())
+                    {
+                        if (cell.CellFormula == null) continue;
+                        if (cell.CellFormula.FormulaType?.Value == CellFormulaValues.DataTable) continue;
+                        var formula = cell.CellFormula.Text?.Trim();
+                        if (string.IsNullOrWhiteSpace(formula)) continue;
+
+                        var cellRef = cell.CellReference?.Value ?? "";
+                        var key = $"{sheetName}!{cellRef}";
+                        allFormulaKeys.Add(key);
+
+                        Core.EvalReport report;
+                        if (!string.IsNullOrEmpty(cellRef) && session.CellMemo.TryGetValue(key, out var memoized))
+                        {
+                            report = new Core.EvalReport(
+                                memoized.IsError ? Core.EvalReportStatus.Error : Core.EvalReportStatus.Evaluated,
+                                memoized);
+                        }
+                        else
+                        {
+                            var circularBefore = session.CircularHits;
+                            report = evaluator.EvaluateForReport(formula, cellRef);
+                            if (!string.IsNullOrEmpty(cellRef) && report.Result != null
+                                && !report.Result.IsLambda && circularBefore == session.CircularHits)
+                                session.CellMemo[key] = report.Result;
+                        }
+
+                        if (report.Status != Core.EvalReportStatus.Evaluated || report.Result == null)
+                            continue;
+
+                        evaluatedKeys.Add(key);
+                        var computed = report.Result.ToCellValueText();
+                        var existing = cell.CellValue?.Text;
+                        bool hasCache = !string.IsNullOrEmpty(existing);
+
+                        if (!hasCache || !CachedComputedAgree(existing!, computed))
+                        {
+                            WriteFormulaResultToCell(cell, report.Result);
+                            updatedKeys.Add(key);
+                            sheetChanged = true;
+                            passChanges++;
+                        }
+                    }
+                }
+
+                if (sheetChanged) _dirtyWorksheets.Add(wsPart);
+            }
+
+            if (passChanges == 0) break;
+        }
+
+        if (updatedKeys.Count > 0)
+        {
+            EnsureFullCalcOnLoad();
+            Save();
+        }
+
+        int total = allFormulaKeys.Count;
+        int updated = updatedKeys.Count;
+        int skipped = Math.Max(0, total - evaluatedKeys.Count);
+        int unchanged = Math.Max(0, total - updated - skipped);
+        return new FormulaRefreshSummary(total, updated, unchanged, skipped, passesRun);
+    }
+
     /// <summary>
     /// Compare a cached <x:v> string against a freshly computed value. Numeric
     /// pairs compare with a 1e-9 relative tolerance to absorb IEEE round-trip

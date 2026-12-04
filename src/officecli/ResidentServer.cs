@@ -1969,10 +1969,19 @@ public class ResidentServer : IDisposable
     private void ExecuteRefresh(ResidentRequest req)
     {
         _lastRefreshFailed = false;
+        if (_handler is OfficeCli.Handlers.ExcelHandler)
+        {
+            PromoteToEditable();
+            var xl = (OfficeCli.Handlers.ExcelHandler)_handler;
+            var summary = xl.RefreshAllFormulaCaches();
+            if (summary.Updated > 0) _dirty = false; // RefreshAllFormulaCaches already persisted
+            Console.WriteLine($"Refreshed: {_filePath} (backend: evaluator, formulas: {summary.TotalFormulas}, updated: {summary.Updated}, unchanged: {summary.Unchanged}, skipped: {summary.Skipped}, passes: {summary.Passes})");
+            return;
+        }
         if (_handler is not OfficeCli.Handlers.WordHandler)
         {
             _lastRefreshFailed = true;
-            Console.Error.WriteLine("refresh currently only supports .docx files.");
+            Console.Error.WriteLine("refresh currently only supports .docx and .xlsx files.");
             return;
         }
         _handler.Dispose();

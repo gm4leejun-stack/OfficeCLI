@@ -12,7 +12,7 @@ static partial class CommandBuilder
     {
         var fileArg = new Argument<FileInfo>("file") { Description = "Office document path" };
 
-        var cmd = new Command("refresh", "Recalculate derived field values (TOC page numbers, PAGE/NUMPAGES, cross-references). Word + Windows required for .docx.");
+        var cmd = new Command("refresh", "Recalculate derived cached values (.docx fields/TOC via Word or HTML; .xlsx/.xlsm formula <v> caches via built-in evaluator).");
         cmd.Add(fileArg);
         cmd.Add(jsonOption);
 
@@ -27,8 +27,17 @@ static partial class CommandBuilder
             }, json) is { } rc) return rc;
 
             var ext = Path.GetExtension(file.FullName).ToLowerInvariant();
+            if (ext is ".xlsx" or ".xlsm")
+            {
+                using var xl = new OfficeCli.Handlers.ExcelHandler(file.FullName, editable: true);
+                var summary = xl.RefreshAllFormulaCaches();
+                var xlMsg = $"Refreshed: {file.FullName} (backend: evaluator, formulas: {summary.TotalFormulas}, updated: {summary.Updated}, unchanged: {summary.Unchanged}, skipped: {summary.Skipped}, passes: {summary.Passes})";
+                if (json) Console.WriteLine(OutputFormatter.WrapEnvelopeText(xlMsg));
+                else Console.WriteLine(xlMsg);
+                return 0;
+            }
             if (ext != ".docx" && ext != ".docm")
-                throw new CliException($"refresh currently only supports .docx files (got {ext}).")
+                throw new CliException($"refresh currently only supports .docx and .xlsx files (got {ext}).")
                 { Code = "unsupported_type" };
 
             bool ok = false;
