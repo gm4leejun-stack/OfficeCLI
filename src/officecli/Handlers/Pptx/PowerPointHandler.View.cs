@@ -543,6 +543,7 @@ public partial class PowerPointHandler
             || collector.ShouldScan(Core.IssueSubtypes.PresetAdjustRefused)
             || collector.ShouldScan(Core.IssueSubtypes.PictureAspectDistorted)
             || collector.ShouldScan(Core.IssueSubtypes.TextOverflow)
+            || collector.ShouldScan(Core.IssueSubtypes.ShapeOverlap)
             || collector.ShouldScan(Core.IssueSubtypes.SlideFieldNotEvaluated);
 
         if (needPerSlideLoop)
@@ -856,27 +857,26 @@ public partial class PowerPointHandler
                     }
                 }
 
-                // Occlusion: a text shape whose box is substantially covered by a
-                // LATER (higher z-order) opaque shape — the text is painted under an
-                // opaque fill and reads as hidden. The shape's OWN background is
-                // earlier in paint order, so it is never the culprit. Requires an
-                // explicit opaque fill on the occluder and >20% area overlap, so a
-                // text box correctly stacked over its own card, a translucent scrim,
-                // or an incidental graze never trips it.
+                // Occlusion & text-on-text collision (`shape_overlap`):
+                // 1) A text shape covered >=20% by a LATER opaque shape / picture / chart / table.
+                // 2) Two unfilled text boxes with text directly colliding (>=25% of smaller box).
                 if (!string.IsNullOrWhiteSpace(offText) && shapeIdx - 1 < allBoxes.Count)
                 {
                     var ab = allBoxes[PathIndex.ToArrayIndex(shapeIdx)];
                     long aArea = ab.w * ab.h;
                     if (aArea > 0)
                     {
+                        bool reportedOverlap = false;
                         for (int j = shapeIdx; j < allBoxes.Count; j++)
                         {
                             var bb = allBoxes[j];
-                            if (!bb.opaque) continue;
+                            if (bb.w <= 0 || bb.h <= 0) continue;
                             long ixw = Math.Min(ab.x + ab.w, bb.x + bb.w) - Math.Max(ab.x, bb.x);
                             long ixh = Math.Min(ab.y + ab.h, bb.y + bb.h) - Math.Max(ab.y, bb.y);
                             if (ixw <= 0 || ixh <= 0) continue;
-                            if ((ixw * ixh) * 5 >= aArea) // ≥20% of the text box covered
+                            long interArea = ixw * ixh;
+
+                            if (bb.opaque && interArea * 5 >= aArea)
                             {
                                 var occPath = $"/slide[{slideNum}]/{BuildElementPathSegment("shape", shapes[j], j + 1)}";
                                 var occSnip = System.Text.RegularExpressions.Regex.Replace(offText.Trim(), @"\s+", " ");
@@ -885,11 +885,93 @@ public partial class PowerPointHandler
                                 {
                                     Id = $"O{++issueNum}",
                                     Type = IssueType.Format,
+                                    Subtype = Core.IssueSubtypes.ShapeOverlap,
                                     Severity = IssueSeverity.Warning,
                                     Path = shapePath,
                                     Message = $"Text \"{occSnip}\" is hidden behind overlapping shape {occPath}"
                                 });
+                                reportedOverlap = true;
                                 break;
+                            }
+                            else if (!ab.opaque && !bb.opaque)
+                            {
+                                var otherText = GetShapeText(shapes[j]);
+                                long minArea = Math.Min(aArea, bb.w * bb.h);
+                                if (!string.IsNullOrWhiteSpace(otherText) && minArea > 0 && interArea * 4 >= minArea)
+                                {
+                                    var occPath = $"/slide[{slideNum}]/{BuildElementPathSegment("shape", shapes[j], j + 1)}";
+                                    var occSnip = System.Text.RegularExpressions.Regex.Replace(offText.Trim(), @"\s+", " ");
+                                    if (occSnip.Length > 40) occSnip = occSnip[..40] + "…";
+                                    issues.Add(new DocumentIssue
+                                    {
+                                        Id = $"O{++issueNum}",
+                                        Type = IssueType.Format,
+                                        Subtype = Core.IssueSubtypes.ShapeOverlap,
+                                        Severity = IssueSeverity.Warning,
+                                        Path = shapePath,
+                                        Message = $"Text \"{occSnip}\" overlaps text box {occPath}"
+                                    });
+                                    reportedOverlap = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!reportedOverlap)
+                        {
+                            bool seenSelf = false;
+                            int picIdx = 0, gfIdx = 0;
+                            foreach (var el in shapeTree.ChildElements)
+                            {
+                                if (el is Picture) picIdx++;
+                                else if (el is GraphicFrame) gfIdx++;
+
+                                if (!seenSelf)
+                                {
+                                    if (ReferenceEquals(el, shape)) seenSelf = true;
+                                    continue;
+                                }
+
+                                string? occKind = null;
+                                int occN = 0;
+                                long ox2 = 0, oy2 = 0, ow2 = 0, oh2 = 0;
+                                if (el is Picture pic && TryBox(pic.ShapeProperties?.Transform2D, out ox2, out oy2, out ow2, out oh2))
+                                {
+                                    occKind = "picture";
+                                    occN = picIdx;
+                                }
+                                else if (el is GraphicFrame gf
+                                    && gf.Transform?.Offset?.X != null && gf.Transform.Offset.Y != null
+                                    && gf.Transform.Extents?.Cx != null && gf.Transform.Extents.Cy != null)
+                                {
+                                    ox2 = gf.Transform.Offset.X.Value;
+                                    oy2 = gf.Transform.Offset.Y.Value;
+                                    ow2 = gf.Transform.Extents.Cx.Value;
+                                    oh2 = gf.Transform.Extents.Cy.Value;
+                                    occKind = gf.Descendants<Drawing.Table>().Any() ? "table"
+                                        : gf.Descendants<DocumentFormat.OpenXml.Drawing.Charts.ChartReference>().Any() ? "chart" : "graphicFrame";
+                                    occN = gfIdx;
+                                }
+
+                                if (occKind == null || ow2 <= 0 || oh2 <= 0) continue;
+                                long ixw = Math.Min(ab.x + ab.w, ox2 + ow2) - Math.Max(ab.x, ox2);
+                                long ixh = Math.Min(ab.y + ab.h, oy2 + oh2) - Math.Max(ab.y, oy2);
+                                if (ixw > 0 && ixh > 0 && (ixw * ixh) * 5 >= aArea)
+                                {
+                                    var occPath = $"/slide[{slideNum}]/{BuildElementPathSegment(occKind, el, occN)}";
+                                    var occSnip = System.Text.RegularExpressions.Regex.Replace(offText.Trim(), @"\s+", " ");
+                                    if (occSnip.Length > 40) occSnip = occSnip[..40] + "…";
+                                    issues.Add(new DocumentIssue
+                                    {
+                                        Id = $"O{++issueNum}",
+                                        Type = IssueType.Format,
+                                        Subtype = Core.IssueSubtypes.ShapeOverlap,
+                                        Severity = IssueSeverity.Warning,
+                                        Path = shapePath,
+                                        Message = $"Text \"{occSnip}\" is hidden behind overlapping {occKind} {occPath}"
+                                    });
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1193,10 +1275,17 @@ public partial class PowerPointHandler
         }
 
         // Deck-level text-only ("whiteboard") slide check: gentle Info hint when
-        // >50% of body slides (excluding cover/closing) and >=2 slides lack visual elements.
+        // >=50% of body slides (excluding cover/closing) and >=2 slides lack visual elements.
         if (collector.ShouldScan(Core.IssueSubtypes.TextOnlySlide))
         {
             CheckTextOnlySlides(slideParts, slideW, slideH, ref issueNum, collector);
+        }
+
+        // Deck-level off-slide ghost accumulation check: flags excessive off-canvas
+        // staging shapes (>10 on a single slide or >30 across the deck).
+        if (collector.ShouldScan(Core.IssueSubtypes.OffSlideGhostAccumulation))
+        {
+            CheckOffSlideGhostAccumulation(slideParts, slideW, slideH, ref issueNum, collector);
         }
 
         return collector.Issues;
@@ -1790,6 +1879,84 @@ public partial class PowerPointHandler
                 Message = $"Text-only body slides ({textOnlyBodySlides.Count}/{bodyCount}, {pct}%): Slides {slideList} lack visual elements",
                 Context = $"Slides {slideList}",
                 Suggestion = "Consider adding visual blocks (filled/bordered cards >=2cm², charts, tables, images, or dividers) to break up plain text layouts."
+            });
+        }
+    }
+
+    private void CheckOffSlideGhostAccumulation(
+        List<SlidePart> slideParts,
+        long slideW,
+        long slideH,
+        ref int issueNum,
+        Core.IssueCollector collector)
+    {
+        const int MaxPerSlideOffCanvas = 10;
+        const int MaxDeckOffCanvas = 30;
+
+        int totalOffSlide = 0;
+        var hotSlides = new List<(int SlideNum, int Count)>();
+
+        for (int i = 0; i < slideParts.Count; i++)
+        {
+            var shapeTree = GetSlide(slideParts[i]).CommonSlideData?.ShapeTree;
+            if (shapeTree == null) continue;
+
+            int slideOff = 0;
+            foreach (var el in shapeTree.ChildElements)
+            {
+                long x, y, w, h;
+                switch (el)
+                {
+                    case Shape sp when TryBox(sp.ShapeProperties?.Transform2D, out x, out y, out w, out h):
+                        break;
+                    case Picture pic when TryBox(pic.ShapeProperties?.Transform2D, out x, out y, out w, out h):
+                        break;
+                    case ConnectionShape cx when TryBox(cx.ShapeProperties?.Transform2D, out x, out y, out w, out h):
+                        break;
+                    case GraphicFrame gf when gf.Transform?.Offset?.X != null && gf.Transform.Offset.Y != null
+                        && gf.Transform.Extents?.Cx != null && gf.Transform.Extents.Cy != null:
+                        x = gf.Transform.Offset.X.Value;
+                        y = gf.Transform.Offset.Y.Value;
+                        w = gf.Transform.Extents.Cx.Value;
+                        h = gf.Transform.Extents.Cy.Value;
+                        break;
+                    case GroupShape grp when grp.GroupShapeProperties?.TransformGroup is { } tg
+                        && tg.Offset?.X != null && tg.Offset.Y != null
+                        && tg.Extents?.Cx != null && tg.Extents.Cy != null:
+                        x = tg.Offset.X.Value;
+                        y = tg.Offset.Y.Value;
+                        w = tg.Extents.Cx.Value;
+                        h = tg.Extents.Cy.Value;
+                        break;
+                    default:
+                        continue;
+                }
+
+                if (w <= 0 || h <= 0) continue;
+                bool fullyOutside = x >= slideW || y >= slideH || x + w <= 0 || y + h <= 0;
+                if (fullyOutside) slideOff++;
+            }
+
+            totalOffSlide += slideOff;
+            if (slideOff > MaxPerSlideOffCanvas)
+                hotSlides.Add((i + 1, slideOff));
+        }
+
+        if (hotSlides.Count > 0 || totalOffSlide > MaxDeckOffCanvas)
+        {
+            var detail = hotSlides.Count > 0
+                ? string.Join(", ", hotSlides.Select(s => $"Slide {s.SlideNum} ({s.Count})"))
+                : $"total {totalOffSlide} across {slideParts.Count} slides";
+            collector.TryAdd(new DocumentIssue
+            {
+                Id = $"G{++issueNum}",
+                Type = IssueType.Format,
+                Subtype = Core.IssueSubtypes.OffSlideGhostAccumulation,
+                Severity = IssueSeverity.Warning,
+                Path = hotSlides.Count == 1 ? $"/slide[{hotSlides[0].SlideNum}]" : "/slides",
+                Message = $"Off-slide ghost accumulation: {totalOffSlide} off-canvas element(s) ({detail})",
+                Context = detail,
+                Suggestion = "Remove unused off-canvas staging/ghost shapes left behind by cloned slides."
             });
         }
     }

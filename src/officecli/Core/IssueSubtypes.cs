@@ -101,6 +101,18 @@ public static class IssueSubtypes
     /// Format bucket, Warning.</summary>
     public const string TextOverflow = "text_overflow";
 
+    /// <summary>pptx-only: a text box is substantially occluded (&gt;=20% area) by
+    /// a higher z-order opaque shape/picture/chart/table, or two unfilled text
+    /// boxes with text directly collide (&gt;=25% of the smaller box).
+    /// Format bucket, Warning.</summary>
+    public const string ShapeOverlap = "shape_overlap";
+
+    /// <summary>pptx-only: excessive off-slide elements accumulated outside the
+    /// slide canvas (&gt;10 on a single slide or &gt;30 across the deck), commonly
+    /// caused by cloning Morph slides without removing previous-section off-slide
+    /// staging shapes. Format bucket, Warning.</summary>
+    public const string OffSlideGhostAccumulation = "off_slide_ghost_accumulation";
+
     /// <summary>pptx-only: Slide N (N &gt;= 2) declares a PowerPoint by-object
     /// Morph transition (<c>morph</c> inside <c>&lt;p:transition&gt;</c>), yet
     /// Slide N-1 and Slide N share no matched shape pair with meaningful
@@ -156,6 +168,8 @@ public static class IssueSubtypes
         new IssueSubtypeSpec(PictureAspectDistorted, "pptx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(PresetAdjustRefused, "pptx", IssueType.Structure, IssueSeverity.Error),
         new IssueSubtypeSpec(TextOverflow, "pptx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(ShapeOverlap, "pptx", IssueType.Format, IssueSeverity.Warning),
+        new IssueSubtypeSpec(OffSlideGhostAccumulation, "pptx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(StaticMorphTransition, "pptx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(TextOnlySlide, "pptx", IssueType.Format, IssueSeverity.Info),
     };

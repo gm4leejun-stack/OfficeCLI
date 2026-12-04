@@ -399,6 +399,84 @@ public class PowerPointQualityIssuesTests
         }
     }
 
+    [Test]
+    public void ShapeOverlap_DetectsChartAndTextCollision_SkipsCardUnderText()
+    {
+        var path = CreateTempPptx(presPart =>
+        {
+            // Slide 1: filled card (earlier) with text box stacked cleanly on top -> NO overlap issue
+            var s1 = AddBlankSlide(presPart);
+            AppendFilledCard(s1, "CardBg", 2 * Cm, 2 * Cm, 12 * Cm, 6 * Cm, "1E293B", "");
+            AppendPlainTextBox(s1, "CardLabel", 3 * Cm, 3 * Cm, 10 * Cm, 2 * Cm, "Clean Card Label");
+
+            // Slide 2: text box covered by a LATER chart -> MUST fire shape_overlap
+            var s2 = AddBlankSlide(presPart);
+            AppendPlainTextBox(s2, "HiddenCaption", 4 * Cm, 5 * Cm, 10 * Cm, 2 * Cm, "Hidden Under Chart");
+            AppendChartFrame(s2, 2 * Cm, 3 * Cm, 18 * Cm, 10 * Cm);
+
+            // Slide 3: two unfilled text boxes directly colliding -> MUST fire shape_overlap
+            var s3 = AddBlankSlide(presPart);
+            AppendPlainTextBox(s3, "TextA", 2 * Cm, 4 * Cm, 12 * Cm, 3 * Cm, "First Heading");
+            AppendPlainTextBox(s3, "TextB", 3 * Cm, 4 * Cm, 12 * Cm, 3 * Cm, "Colliding Heading");
+        });
+
+        try
+        {
+            using var handler = new PowerPointHandler(path, editable: false);
+            var overlaps = handler.ViewAsIssues(IssueSubtypes.ShapeOverlap);
+            Assert.That(overlaps.Count, Is.EqualTo(2));
+            Assert.That(overlaps[0].Path, Does.StartWith("/slide[2]/"));
+            Assert.That(overlaps[0].Message, Does.Contain("chart"));
+            Assert.That(overlaps[1].Path, Does.StartWith("/slide[3]/"));
+            Assert.That(overlaps[1].Message, Does.Contain("overlaps text box"));
+        }
+        finally
+        {
+            TryDeleteParentDir(path);
+        }
+    }
+
+    [Test]
+    public void OffSlideGhostAccumulation_FlagsExcessiveOffCanvasShapes_AllowsNormalMorphStaging()
+    {
+        var cleanPath = CreateTempPptx(presPart =>
+        {
+            var s1 = AddBlankSlide(presPart);
+            AppendFilledCard(s1, "Visible", 2 * Cm, 2 * Cm, 8 * Cm, 4 * Cm, "2563EB", "Main");
+            // 2 off-slide staging shapes -> normal, must NOT fire
+            AppendFilledCard(s1, "!!stage1", 36 * Cm, 2 * Cm, 4 * Cm, 2 * Cm, "2563EB", "Stage 1");
+            AppendFilledCard(s1, "!!stage2", 36 * Cm, 5 * Cm, 4 * Cm, 2 * Cm, "2563EB", "Stage 2");
+        });
+
+        var ghostPath = CreateTempPptx(presPart =>
+        {
+            var s1 = AddBlankSlide(presPart);
+            AppendFilledCard(s1, "Visible", 2 * Cm, 2 * Cm, 8 * Cm, 4 * Cm, "2563EB", "Main");
+            // 12 off-slide ghost shapes on a single slide (>10 threshold) -> MUST fire
+            for (int k = 1; k <= 12; k++)
+                AppendFilledCard(s1, $"!!ghost{k}", 36 * Cm, k * Cm, 4 * Cm, 1 * Cm, "64748B", "");
+        });
+
+        try
+        {
+            using (var cleanHandler = new PowerPointHandler(cleanPath, editable: false))
+                Assert.That(cleanHandler.ViewAsIssues(IssueSubtypes.OffSlideGhostAccumulation), Is.Empty);
+
+            using (var ghostHandler = new PowerPointHandler(ghostPath, editable: false))
+            {
+                var ghosts = ghostHandler.ViewAsIssues(IssueSubtypes.OffSlideGhostAccumulation);
+                Assert.That(ghosts.Count, Is.EqualTo(1));
+                Assert.That(ghosts[0].Path, Is.EqualTo("/slide[1]"));
+                Assert.That(ghosts[0].Message, Does.Contain("12 off-canvas element(s)"));
+            }
+        }
+        finally
+        {
+            TryDeleteParentDir(cleanPath);
+            TryDeleteParentDir(ghostPath);
+        }
+    }
+
     private static void AppendSizedTextBox(SlidePart slidePart, string name, long x, long y, long w, long h, int fontSizeHundredthsPt, string text)
     {
         var tree = slidePart.Slide!.CommonSlideData!.ShapeTree!;
