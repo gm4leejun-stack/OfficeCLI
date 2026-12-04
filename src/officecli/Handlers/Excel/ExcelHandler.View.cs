@@ -1050,7 +1050,8 @@ public partial class ExcelHandler
         bool scanDataOverlap = shouldScan(Core.IssueSubtypes.ChartOverlapsData, IssueType.Format);
         bool scanChartOverlap = shouldScan(Core.IssueSubtypes.ChartOverlapsChart, IssueType.Format);
         bool scanMissingTitle = shouldScan(Core.IssueSubtypes.ChartSeriesMissingTitle, IssueType.Content);
-        if (!scanDataOverlap && !scanChartOverlap && !scanMissingTitle) return;
+        bool scanNonNumericValues = shouldScan(Core.IssueSubtypes.ChartSeriesNonNumericValues, IssueType.Content);
+        if (!scanDataOverlap && !scanChartOverlap && !scanMissingTitle && !scanNonNumericValues) return;
 
         foreach (var (sheetName, wsPart) in CachedWorksheets())
         {
@@ -1131,7 +1132,7 @@ public partial class ExcelHandler
                     if (chartRef == null) continue;
                     chartIdx++;
 
-                    if (scanMissingTitle && !string.IsNullOrEmpty(chartRef.Id?.Value))
+                    if ((scanMissingTitle || scanNonNumericValues) && !string.IsNullOrEmpty(chartRef.Id?.Value))
                     {
                         try
                         {
@@ -1232,10 +1233,11 @@ public partial class ExcelHandler
                 }
             }
 
-            // Missing series title check (<c:ser> without non-empty <c:tx>).
-            // Skip category-legend chart types (pie/doughnut/ofPie) where Excel's
-            // legend renders category names (<c:cat>) rather than series titles.
-            if (scanMissingTitle)
+            // Series-level semantic checks:
+            // 1. Missing series title (<c:ser> without non-empty <c:tx>), skipping
+            //    category-legend chart types (pie/doughnut/ofPie).
+            // 2. Non-numeric value range (<c:val>/<c:yVal> referencing a text-only column).
+            if (scanMissingTitle || scanNonNumericValues)
             {
                 if (orderedChartParts.Count == 0)
                 {
@@ -1253,25 +1255,58 @@ public partial class ExcelHandler
                         if (limit.HasValue && issues.Count >= limit.Value) break;
                         serIdx++;
                         var parentChartType = ser.Parent?.LocalName ?? "";
-                        if (parentChartType is "pieChart" or "pie3DChart" or "doughnutChart" or "ofPieChart")
-                            continue;
 
-                        var tx = ser.Elements().FirstOrDefault(e => e.LocalName == "tx");
-                        bool hasTitle = tx != null && (
-                            tx.Descendants().Any(e => e.LocalName == "f" && !string.IsNullOrWhiteSpace(e.InnerText))
-                            || tx.Descendants().Any(e => e.LocalName == "v" && !string.IsNullOrWhiteSpace(e.InnerText)));
-                        if (!hasTitle)
+                        if (scanMissingTitle
+                            && parentChartType is not ("pieChart" or "pie3DChart" or "doughnutChart" or "ofPieChart"))
                         {
-                            issues.Add(new DocumentIssue
+                            var tx = ser.Elements().FirstOrDefault(e => e.LocalName == "tx");
+                            bool hasTitle = tx != null && (
+                                tx.Descendants().Any(e => e.LocalName == "f" && !string.IsNullOrWhiteSpace(e.InnerText))
+                                || tx.Descendants().Any(e => e.LocalName == "v" && !string.IsNullOrWhiteSpace(e.InnerText)));
+                            if (!hasTitle)
                             {
-                                Id = $"C{++issueNum}",
-                                Type = IssueType.Content,
-                                Subtype = Core.IssueSubtypes.ChartSeriesMissingTitle,
-                                Severity = IssueSeverity.Warning,
-                                Path = $"/{sheetName}/chart[{cpIdx}]/series[{serIdx}]",
-                                Message = "Chart series missing title (legend will render as '?')",
-                                Suggestion = "Bind the series title to a header cell or set an explicit series name."
-                            });
+                                issues.Add(new DocumentIssue
+                                {
+                                    Id = $"C{++issueNum}",
+                                    Type = IssueType.Content,
+                                    Subtype = Core.IssueSubtypes.ChartSeriesMissingTitle,
+                                    Severity = IssueSeverity.Warning,
+                                    Path = $"/{sheetName}/chart[{cpIdx}]/series[{serIdx}]",
+                                    Message = "Chart series missing title (legend will render as '?')",
+                                    Suggestion = "Bind the series title to a header cell or set an explicit series name."
+                                });
+                            }
+                        }
+
+                        if (scanNonNumericValues && (!limit.HasValue || issues.Count < limit.Value))
+                        {
+                            var valContainer = ser.Elements().FirstOrDefault(e => e.LocalName is "val" or "yVal");
+                            var valFormula = valContainer?.Descendants()
+                                .FirstOrDefault(e => e.LocalName == "f")?.InnerText?.Trim();
+                            if (!string.IsNullOrEmpty(valFormula))
+                            {
+                                var resolvedCells = ResolveChartFormulaCellKinds(valFormula);
+                                if (resolvedCells != null)
+                                {
+                                    var nonEmpty = resolvedCells.Where(c => !string.IsNullOrWhiteSpace(c.Text)).ToList();
+                                    if (nonEmpty.Count > 0 && nonEmpty.All(c => c.IsText))
+                                    {
+                                        var sample = string.Join(", ", nonEmpty.Select(c => c.Text).Take(3));
+                                        if (nonEmpty.Count > 3) sample += ", ...";
+                                        issues.Add(new DocumentIssue
+                                        {
+                                            Id = $"C{++issueNum}",
+                                            Type = IssueType.Content,
+                                            Subtype = Core.IssueSubtypes.ChartSeriesNonNumericValues,
+                                            Severity = IssueSeverity.Warning,
+                                            Path = $"/{sheetName}/chart[{cpIdx}]/series[{serIdx}]",
+                                            Message = $"Chart series value range '{valFormula}' contains only text ({nonEmpty.Count} text cell(s), 0 numeric values) — chart will plot as zeros",
+                                            Context = $"formula={valFormula} sample=[{sample}]",
+                                            Suggestion = "Point <c:val> / <c:yVal> to a numeric data column rather than a text label column."
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1342,6 +1377,93 @@ public partial class ExcelHandler
                 values.Add(cell.CellValue?.Text ?? "");
             }
         return values;
+    }
+
+    private readonly record struct ResolvedCellKind(string Text, bool IsText);
+
+    /// <summary>Resolve a chart formula range into typed cell values, properly
+    /// dereferencing SharedString and InlineString cells so SharedString indices
+    /// (0, 1, 2) are never mistaken for numeric chart values.</summary>
+    private List<ResolvedCellKind>? ResolveChartFormulaCellKinds(string formula)
+    {
+        var bang = formula.IndexOf('!');
+        if (bang <= 0) return null;
+        var sheetPart = formula[..bang].Trim();
+        if (sheetPart.StartsWith('\'') && sheetPart.EndsWith('\''))
+            sheetPart = sheetPart[1..^1].Replace("''", "'");
+        var rangePart = formula[(bang + 1)..].Replace("$", "");
+        var wsPart = CachedWorksheets()
+            .FirstOrDefault(w => string.Equals(w.Name, sheetPart, StringComparison.OrdinalIgnoreCase))
+            .Part;
+        if (wsPart == null) return null;
+        var sheetData = GetSheet(wsPart).GetFirstChild<SheetData>();
+        if (sheetData == null) return null;
+
+        var parts = rangePart.Split(':');
+        var first = parts[0];
+        var last = parts.Length > 1 ? parts[1] : parts[0];
+        if (!System.Text.RegularExpressions.Regex.IsMatch(first, "^[A-Z]+\\d+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return null;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(last, "^[A-Z]+\\d+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return null;
+
+        var (col1Str, r1) = ParseCellReference(first.ToUpperInvariant());
+        var (col2Str, r2) = ParseCellReference(last.ToUpperInvariant());
+        int c1 = ColumnNameToIndex(col1Str), c2 = ColumnNameToIndex(col2Str);
+        var cellIndex = new Dictionary<string, Cell>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in sheetData.Elements<Row>())
+            foreach (var cell in row.Elements<Cell>())
+                if (cell.CellReference?.Value is { } cr) cellIndex[cr] = cell;
+
+        var sst = _doc.WorkbookPart?.SharedStringTablePart?.SharedStringTable;
+        var sstItems = sst?.Elements<SharedStringItem>().ToList();
+
+        var result = new List<ResolvedCellKind>();
+        for (int r = r1; r <= r2; r++)
+        {
+            for (int c = c1; c <= c2; c++)
+            {
+                var addr = $"{IndexToColumnName(c)}{r}";
+                if (!cellIndex.TryGetValue(addr, out var cell))
+                {
+                    result.Add(new ResolvedCellKind("", false));
+                    continue;
+                }
+
+                var dt = cell.DataType?.Value;
+                if (dt == CellValues.InlineString)
+                {
+                    var txt = cell.InlineString?.InnerText ?? "";
+                    bool isNumericText = double.TryParse(txt.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _);
+                    result.Add(new ResolvedCellKind(txt, !string.IsNullOrWhiteSpace(txt) && !isNumericText && !txt.TrimStart().StartsWith('#')));
+                }
+                else if (dt == CellValues.SharedString)
+                {
+                    string txt = "";
+                    if (int.TryParse(cell.CellValue?.Text, out int idx) && sstItems != null && idx >= 0 && idx < sstItems.Count)
+                        txt = sstItems[idx].InnerText ?? "";
+                    bool isNumericText = double.TryParse(txt.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _);
+                    result.Add(new ResolvedCellKind(txt, !string.IsNullOrWhiteSpace(txt) && !isNumericText && !txt.TrimStart().StartsWith('#')));
+                }
+                else if (dt == CellValues.String)
+                {
+                    var txt = cell.CellValue?.Text ?? "";
+                    bool isNumericText = double.TryParse(txt.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _);
+                    result.Add(new ResolvedCellKind(txt, !string.IsNullOrWhiteSpace(txt) && !isNumericText && !txt.TrimStart().StartsWith('#')));
+                }
+                else if (dt == CellValues.Error || dt == CellValues.Boolean)
+                {
+                    result.Add(new ResolvedCellKind(cell.CellValue?.Text ?? "", false));
+                }
+                else
+                {
+                    var raw = cell.CellValue?.Text ?? "";
+                    bool isText = !string.IsNullOrWhiteSpace(raw)
+                        && !double.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _)
+                        && !raw.TrimStart().StartsWith('#');
+                    result.Add(new ResolvedCellKind(raw, isText));
+                }
+            }
+        }
+        return result;
     }
 
     /// <summary>

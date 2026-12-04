@@ -236,6 +236,101 @@ public class ExcelChartIssuesSemanticsTests
         }
     }
 
+    [Test]
+    public void ChartSeriesValueRange_TextOnlyColumn_ReportsNonNumericValues_NumericColumnIsClean()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"officecli-xlsx-nonnum-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var path = Path.Combine(tmpDir, "nonnum.xlsx");
+            using (var doc = SpreadsheetDocument.Create(path, SpreadsheetDocumentType.Workbook))
+            {
+                var wbPart = doc.AddWorkbookPart();
+                wbPart.Workbook = new Workbook();
+                var wsPart = wbPart.AddNewPart<WorksheetPart>();
+                var sheetData = new SheetData();
+
+                // Column A = text labels (Jan, Feb, Mar), Column B = numeric values (100, 200, 300)
+                string[] months = ["Month", "Jan", "Feb", "Mar"];
+                string[] vals = ["Sales", "100", "200", "300"];
+                for (uint r = 1; r <= 4; r++)
+                {
+                    var row = new Row { RowIndex = r };
+                    row.Append(new Cell
+                    {
+                        CellReference = $"A{r}",
+                        DataType = CellValues.InlineString,
+                        InlineString = new InlineString(new Text(months[r - 1]))
+                    });
+                    if (r == 1)
+                    {
+                        row.Append(new Cell
+                        {
+                            CellReference = $"B{r}",
+                            DataType = CellValues.InlineString,
+                            InlineString = new InlineString(new Text(vals[r - 1]))
+                        });
+                    }
+                    else
+                    {
+                        row.Append(new Cell
+                        {
+                            CellReference = $"B{r}",
+                            CellValue = new CellValue(vals[r - 1])
+                        });
+                    }
+                    sheetData.Append(row);
+                }
+                wsPart.Worksheet = new Worksheet(sheetData);
+
+                var dp = wsPart.AddNewPart<DrawingsPart>();
+                var drawing = new Xdr.WorksheetDrawing();
+
+                // Chart 1: Series 1 mistakenly binds <c:val> to text column A2:A4; Series 2 binds to numeric B2:B4
+                var cp = dp.AddNewPart<ChartPart>();
+                cp.ChartSpace = new C.ChartSpace(
+                    new C.Chart(
+                        new C.PlotArea(
+                            new C.LineChart(
+                                new C.LineChartSeries(
+                                    new C.Index { Val = 0U },
+                                    new C.Order { Val = 0U },
+                                    new C.SeriesText(new C.NumericValue("Bad Series")),
+                                    new C.Values(new C.NumberReference(new C.Formula("Sheet1!$A$2:$A$4")))
+                                ),
+                                new C.LineChartSeries(
+                                    new C.Index { Val = 1U },
+                                    new C.Order { Val = 1U },
+                                    new C.SeriesText(new C.NumericValue("Good Series")),
+                                    new C.Values(new C.NumberReference(new C.Formula("Sheet1!$B$2:$B$4")))
+                                )
+                            )
+                        )
+                    )
+                );
+                drawing.Append(MakeTwoCellChartAnchor(dp.GetIdOfPart(cp), 4, 0, 10, 10));
+
+                dp.WorksheetDrawing = drawing;
+                wsPart.Worksheet.Append(new Drawing { Id = wsPart.GetIdOfPart(dp) });
+                var sheets = wbPart.Workbook.AppendChild(new Sheets());
+                sheets.Append(new Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = 1U, Name = "Sheet1" });
+                wbPart.Workbook.Save();
+            }
+
+            using var handler = new ExcelHandler(path, editable: false);
+            var issues = handler.ViewAsIssues(IssueSubtypes.ChartSeriesNonNumericValues);
+            Assert.That(issues.Count, Is.EqualTo(1));
+            Assert.That(issues[0].Path, Is.EqualTo("/Sheet1/chart[1]/series[1]"));
+            Assert.That(issues[0].Message, Does.Contain("Sheet1!$A$2:$A$4"));
+            Assert.That(issues[0].Context, Does.Contain("Jan"));
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
     private static Xdr.TwoCellAnchor MakeTwoCellChartAnchor(string rId, int c1, int r1, int c2, int r2) =>
         new(
             new Xdr.FromMarker(

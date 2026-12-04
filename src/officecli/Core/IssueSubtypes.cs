@@ -43,6 +43,11 @@ public static class IssueSubtypes
     public const string ChartOverlapsData = "chart_overlaps_data";
     public const string ChartOverlapsChart = "chart_overlaps_chart";
     public const string ChartSeriesMissingTitle = "chart_series_missing_title";
+    /// <summary>xlsx-only: a chart series value range (<c>&lt;c:val&gt;</c> or
+    /// <c>&lt;c:yVal&gt;</c>) resolves exclusively to non-numeric text cells
+    /// (at least 1 non-empty text cell, 0 numeric values) — Excel plots a flat
+    /// zero line/bars. Content bucket, Warning.</summary>
+    public const string ChartSeriesNonNumericValues = "chart_series_non_numeric_values";
     public const string DefinedNameBroken = "definedname_broken";
     public const string DefinedNameTargetMissing = "definedname_target_missing";
     public const string BrokenPartRef = "broken_part_ref";
@@ -126,6 +131,7 @@ public static class IssueSubtypes
         new IssueSubtypeSpec(ChartOverlapsData, "xlsx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(ChartOverlapsChart, "xlsx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(ChartSeriesMissingTitle, "xlsx", IssueType.Content, IssueSeverity.Warning),
+        new IssueSubtypeSpec(ChartSeriesNonNumericValues, "xlsx", IssueType.Content, IssueSeverity.Warning),
         new IssueSubtypeSpec(DefinedNameBroken, "xlsx", IssueType.Content, IssueSeverity.Error),
         new IssueSubtypeSpec(DefinedNameTargetMissing, "xlsx", IssueType.Content, IssueSeverity.Warning),
         new IssueSubtypeSpec(NumericOverflow, "xlsx", IssueType.Format, IssueSeverity.Warning),
