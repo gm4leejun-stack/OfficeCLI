@@ -366,6 +366,61 @@ public class PowerPointQualityIssuesTests
         }
     }
 
+    [Test]
+    public void TextOverflow_SingleLineLeadingMarginIsIgnored_GenuineClipIsFlaggedUnderSubtype()
+    {
+        var path = CreateTempPptx(presPart =>
+        {
+            var s1 = AddBlankSlide(presPart);
+            // 1-line 11pt footer in a 19pt-tall box (default insets 7.2pt -> usable ~11.8pt >= 11pt, need 13.2pt):
+            // 1.4pt leading margin does NOT clip glyphs -> must NOT fire!
+            AppendSizedTextBox(s1, "Footer", 2 * Cm, 17 * Cm, 25 * Cm, (long)(19.0 * 12700), 1100, "Page 1 — Confidential");
+
+            // 1-line 36pt title in a 48pt-tall box (usable ~40.8pt >= 36pt, need 43.2pt):
+            // 2.4pt leading margin does NOT clip glyphs -> must NOT fire!
+            AppendSizedTextBox(s1, "Title", 2 * Cm, 1 * Cm, 25 * Cm, (long)(48.0 * 12700), 3600, "Q3 Operating Review");
+
+            // 1-line 20pt text in a 20pt-tall box (usable ~12.8pt < 20pt):
+            // genuinely shorter than font glyph height -> MUST fire text_overflow!
+            AppendSizedTextBox(s1, "Clipped", 2 * Cm, 8 * Cm, 25 * Cm, (long)(20.0 * 12700), 2000, "Genuinely Clipped Heading");
+        });
+
+        try
+        {
+            using var handler = new PowerPointHandler(path, editable: false);
+            var overflows = handler.ViewAsIssues(IssueSubtypes.TextOverflow);
+            Assert.That(overflows.Count, Is.EqualTo(1));
+            Assert.That(overflows[0].Subtype, Is.EqualTo(IssueSubtypes.TextOverflow));
+            Assert.That(overflows[0].Message, Does.Contain("20.0pt"));
+        }
+        finally
+        {
+            TryDeleteParentDir(path);
+        }
+    }
+
+    private static void AppendSizedTextBox(SlidePart slidePart, string name, long x, long y, long w, long h, int fontSizeHundredthsPt, string text)
+    {
+        var tree = slidePart.Slide!.CommonSlideData!.ShapeTree!;
+        tree.Append(new Shape(
+            new NonVisualShapeProperties(
+                new NonVisualDrawingProperties { Id = NextShapeId(slidePart), Name = name },
+                new NonVisualShapeDrawingProperties { TextBox = true },
+                new ApplicationNonVisualDrawingProperties()),
+            new ShapeProperties(
+                new Drawing.Transform2D(
+                    new Drawing.Offset { X = x, Y = y },
+                    new Drawing.Extents { Cx = w, Cy = h }),
+                new Drawing.PresetGeometry(new Drawing.AdjustValueList()) { Preset = Drawing.ShapeTypeValues.Rectangle }),
+            new TextBody(
+                new Drawing.BodyProperties(),
+                new Drawing.ListStyle(),
+                new Drawing.Paragraph(new Drawing.Run(
+                    new Drawing.RunProperties { FontSize = fontSizeHundredthsPt },
+                    new Drawing.Text(text))))
+        ));
+    }
+
     // ==================== Minimal PPTX Builders ====================
 
     private static string CreateTempPptx(Action<PresentationPart> populate)

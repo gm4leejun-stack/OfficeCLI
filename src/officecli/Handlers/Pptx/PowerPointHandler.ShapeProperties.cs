@@ -4159,7 +4159,15 @@ public partial class PowerPointHandler
             totalLines += paraLines;
             estimatedHeight += paraLines * paraLineHeight;
         }
-        if (estimatedHeight > usableHeight * 1.05) // 5% tolerance for rounding
+        // For multi-line text, 1.2x leading accumulates across lines and genuinely clips
+        // the bottom line when estimatedHeight > usableHeight * 1.05.
+        // For single-line text, the 0.2x inter-line leading does not clip glyphs in
+        // PowerPoint — only flag when usableHeight is shorter than the font glyph height
+        // itself OR the deficit exceeds max(3pt, 15% of fontSize).
+        bool isOverflow = totalLines == 1
+            ? (usableHeight < fontSizePt || (estimatedHeight - usableHeight) > Math.Max(3.0, fontSizePt * 0.15))
+            : (estimatedHeight > usableHeight * 1.05);
+        if (isOverflow)
         {
             // Minimum height: text + margins must fit the INSCRIBED rect, so a
             // shrunk preset scales the suggested bounding-box height back up.

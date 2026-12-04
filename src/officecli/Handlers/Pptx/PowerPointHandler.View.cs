@@ -542,6 +542,7 @@ public partial class PowerPointHandler
             || collector.ShouldScan(Core.IssueSubtypes.LowContrast)
             || collector.ShouldScan(Core.IssueSubtypes.PresetAdjustRefused)
             || collector.ShouldScan(Core.IssueSubtypes.PictureAspectDistorted)
+            || collector.ShouldScan(Core.IssueSubtypes.TextOverflow)
             || collector.ShouldScan(Core.IssueSubtypes.SlideFieldNotEvaluated);
 
         if (needPerSlideLoop)
@@ -781,6 +782,7 @@ public partial class PowerPointHandler
                     {
                         Id = $"O{++issueNum}",
                         Type = IssueType.Format,
+                        Subtype = Core.IssueSubtypes.TextOverflow,
                         Severity = IssueSeverity.Warning,
                         Path = shapePath,
                         Message = overflow

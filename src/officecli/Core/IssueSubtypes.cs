@@ -95,6 +95,12 @@ public static class IssueSubtypes
     /// accepts all three, so <c>validate</c> passes. Structure bucket, Error.</summary>
     public const string PresetAdjustRefused = "preset_adjust_refused";
 
+    /// <summary>pptx-only: a text box's estimated rendered text height exceeds
+    /// its usable interior box height (after top/bottom insets and shape
+    /// geometry inscription), risking clipped or overflowing text.
+    /// Format bucket, Warning.</summary>
+    public const string TextOverflow = "text_overflow";
+
     /// <summary>pptx-only: Slide N (N &gt;= 2) declares a PowerPoint by-object
     /// Morph transition (<c>morph</c> inside <c>&lt;p:transition&gt;</c>), yet
     /// Slide N-1 and Slide N share no matched shape pair with meaningful
@@ -149,6 +155,7 @@ public static class IssueSubtypes
         new IssueSubtypeSpec(LowContrast, "pptx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(PictureAspectDistorted, "pptx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(PresetAdjustRefused, "pptx", IssueType.Structure, IssueSeverity.Error),
+        new IssueSubtypeSpec(TextOverflow, "pptx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(StaticMorphTransition, "pptx", IssueType.Format, IssueSeverity.Warning),
         new IssueSubtypeSpec(TextOnlySlide, "pptx", IssueType.Format, IssueSeverity.Info),
     };
