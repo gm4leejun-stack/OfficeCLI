@@ -15,6 +15,122 @@ namespace OfficeCli.Handlers;
 
 public partial class ExcelHandler
 {
+    internal enum SheetAnchorKind
+    {
+        TwoCell,
+        OneCell,
+        Absolute,
+    }
+
+    internal readonly record struct SheetDrawingAnchor(
+        SheetAnchorKind Kind,
+        int FromRow,
+        int ToRow,
+        int FromCol,
+        int ToCol,
+        double FromColOffPt,
+        double FromRowOffPt,
+        double ToColOffPt,
+        double ToRowOffPt,
+        double ExtentWidthPt,
+        double ExtentHeightPt);
+
+    internal readonly record struct SheetDrawingOverlay(
+        SheetDrawingAnchor Anchor,
+        string Html);
+
+    /// <summary>
+    /// Locate the enclosing SpreadsheetDrawing anchor element (TwoCellAnchor,
+    /// OneCellAnchor, or AbsoluteAnchor) for a drawing content node such as
+    /// GraphicFrame, Picture, or Shape. Walks ancestors so mc:AlternateContent
+    /// wrappers do not break anchor discovery.
+    /// </summary>
+    private static OpenXmlElement? FindDrawingAnchor(OpenXmlElement element)
+    {
+        for (var cur = element.Parent; cur != null; cur = cur.Parent)
+        {
+            if (cur is XDR.TwoCellAnchor or XDR.OneCellAnchor or XDR.AbsoluteAnchor)
+                return cur;
+            if (cur is XDR.WorksheetDrawing)
+                break;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Parse a SpreadsheetDrawing anchor element (TwoCellAnchor, OneCellAnchor,
+    /// or AbsoluteAnchor) into point-normalized anchor geometry.
+    /// </summary>
+    internal static bool TryParseDrawingAnchor(OpenXmlElement? anchorElement, out SheetDrawingAnchor anchor)
+    {
+        static int ParseIdx(string? s) => int.TryParse(s, out var v) ? Math.Max(0, v) : 0;
+        static double ParseOffPt(string? s) =>
+            (long.TryParse(s, out var v) ? v : 0L) / EmuConverter.EmuPerPointF;
+
+        if (anchorElement is XDR.TwoCellAnchor two && two.FromMarker != null && two.ToMarker != null)
+        {
+            anchor = new SheetDrawingAnchor(
+                Kind: SheetAnchorKind.TwoCell,
+                FromRow: ParseIdx(two.FromMarker.RowId?.Text),
+                ToRow: ParseIdx(two.ToMarker.RowId?.Text),
+                FromCol: ParseIdx(two.FromMarker.ColumnId?.Text),
+                ToCol: ParseIdx(two.ToMarker.ColumnId?.Text),
+                FromColOffPt: ParseOffPt(two.FromMarker.ColumnOffset?.Text),
+                FromRowOffPt: ParseOffPt(two.FromMarker.RowOffset?.Text),
+                ToColOffPt: ParseOffPt(two.ToMarker.ColumnOffset?.Text),
+                ToRowOffPt: ParseOffPt(two.ToMarker.RowOffset?.Text),
+                ExtentWidthPt: 0,
+                ExtentHeightPt: 0);
+            return true;
+        }
+
+        if (anchorElement is XDR.OneCellAnchor one && one.FromMarker != null)
+        {
+            var ext = one.Extent ?? one.GetFirstChild<XDR.Extent>();
+            var cx = ext?.Cx?.Value ?? 0L;
+            var cy = ext?.Cy?.Value ?? 0L;
+            anchor = new SheetDrawingAnchor(
+                Kind: SheetAnchorKind.OneCell,
+                FromRow: ParseIdx(one.FromMarker.RowId?.Text),
+                ToRow: 0,
+                FromCol: ParseIdx(one.FromMarker.ColumnId?.Text),
+                ToCol: 0,
+                FromColOffPt: ParseOffPt(one.FromMarker.ColumnOffset?.Text),
+                FromRowOffPt: ParseOffPt(one.FromMarker.RowOffset?.Text),
+                ToColOffPt: 0,
+                ToRowOffPt: 0,
+                ExtentWidthPt: cx > 0 ? cx / EmuConverter.EmuPerPointF : 0,
+                ExtentHeightPt: cy > 0 ? cy / EmuConverter.EmuPerPointF : 0);
+            return true;
+        }
+
+        if (anchorElement is XDR.AbsoluteAnchor abs)
+        {
+            var pos = abs.Position ?? abs.GetFirstChild<XDR.Position>();
+            var ext = abs.Extent ?? abs.GetFirstChild<XDR.Extent>();
+            var x = pos?.X?.Value ?? 0L;
+            var y = pos?.Y?.Value ?? 0L;
+            var cx = ext?.Cx?.Value ?? 0L;
+            var cy = ext?.Cy?.Value ?? 0L;
+            anchor = new SheetDrawingAnchor(
+                Kind: SheetAnchorKind.Absolute,
+                FromRow: 0,
+                ToRow: 0,
+                FromCol: 0,
+                ToCol: 0,
+                FromColOffPt: Math.Max(0, x / EmuConverter.EmuPerPointF),
+                FromRowOffPt: Math.Max(0, y / EmuConverter.EmuPerPointF),
+                ToColOffPt: 0,
+                ToRowOffPt: 0,
+                ExtentWidthPt: cx > 0 ? cx / EmuConverter.EmuPerPointF : 0,
+                ExtentHeightPt: cy > 0 ? cy / EmuConverter.EmuPerPointF : 0);
+            return true;
+        }
+
+        anchor = default;
+        return false;
+    }
+
     /// <summary>
     /// Render all charts in a worksheet as SVG elements, respecting anchor positions.
     /// Charts with overlapping row ranges are placed side-by-side using flex layout.
@@ -22,17 +138,17 @@ public partial class ExcelHandler
     private void RenderSheetCharts(StringBuilder sb, WorksheetPart worksheetPart)
     {
         var charts = CollectSheetCharts(worksheetPart);
-        foreach (var (_, _, _, _, _, html) in charts)
-            sb.Append(html);
+        foreach (var overlay in charts)
+            sb.Append(overlay.Html);
     }
 
     /// <summary>
-    /// Pre-render all charts and return them with their anchor row/col positions.
-    /// Charts with overlapping row ranges are grouped into flex rows.
+    /// Pre-render all charts and return them with their parsed anchor geometry
+    /// (TwoCellAnchor, OneCellAnchor, or AbsoluteAnchor).
     /// </summary>
-    private List<(int fromRow, int toRow, int fromCol, int toCol, double colOffsetPt, string html)> CollectSheetCharts(WorksheetPart worksheetPart, string sheetName = "")
+    private List<SheetDrawingOverlay> CollectSheetCharts(WorksheetPart worksheetPart, string sheetName = "")
     {
-        var result = new List<(int fromRow, int toRow, int fromCol, int toCol, double colOffsetPt, string html)>();
+        var result = new List<SheetDrawingOverlay>();
         var drawingsPart = worksheetPart.DrawingsPart;
         if (drawingsPart?.WorksheetDrawing == null) return result;
 
@@ -49,49 +165,29 @@ public partial class ExcelHandler
 
         var chartAnchors = chartFrames.Select(gf =>
         {
-            var anchor = gf.Parent as XDR.TwoCellAnchor;
-            int fromRow = 0, toRow = 0, fromCol = 0, toCol = 0;
-            if (anchor?.FromMarker != null && anchor?.ToMarker != null)
+            var anchorEl = FindDrawingAnchor(gf);
+            if (!TryParseDrawingAnchor(anchorEl, out var parsed))
             {
-                int.TryParse(anchor.FromMarker.RowId?.Text, out fromRow);
-                int.TryParse(anchor.ToMarker.RowId?.Text, out toRow);
-                int.TryParse(anchor.FromMarker.ColumnId?.Text, out fromCol);
-                int.TryParse(anchor.ToMarker.ColumnId?.Text, out toCol);
+                parsed = new SheetDrawingAnchor(
+                    SheetAnchorKind.TwoCell, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             }
-            return (gf, fromRow, toRow, fromCol, toCol);
-        }).OrderBy(x => x.fromRow).ThenBy(x => x.fromCol).ToList();
+            return (gf, anchor: parsed);
+        })
+        .OrderBy(x => x.anchor.FromRow)
+        .ThenBy(x => x.anchor.FromRowOffPt)
+        .ThenBy(x => x.anchor.FromCol)
+        .ThenBy(x => x.anchor.FromColOffPt)
+        .ToList();
 
         // Each chart gets its own overlay (no flex grouping) so drag-to-move works independently
-        foreach (var (gf, fromRow, toRow, fromCol, toCol) in chartAnchors)
+        foreach (var (gf, anchor) in chartAnchors)
         {
             var chartSb = new StringBuilder();
             RenderExcelChart(chartSb, gf, drawingsPart, worksheetPart, sheetName, gfIndexMap.GetValueOrDefault(gf));
-            // Thread the anchor's partial-column EMU offset to the overlay loop. Its
-            // own column-sum (which is hidden-column- and sheet-default-width-aware)
-            // drops this sub-column remainder, leaving the card a fraction of a
-            // column narrow vs Excel; the loop adds it back.
-            result.Add((fromRow, toRow, fromCol, toCol, ChartColOffsetPt(gf), chartSb.ToString()));
+            result.Add(new SheetDrawingOverlay(anchor, chartSb.ToString()));
         }
 
         return result;
-    }
-
-    /// <summary>
-    /// Partial-column EMU offset of a chart's TwoCellAnchor, in points:
-    /// (toColumnOffset − fromColumnOffset) — the fraction of the from/to columns
-    /// the card starts/ends inside. The overlay loop adds this to its whole-column
-    /// sum so the card width matches Excel's sub-column anchor. Returns 0 when the
-    /// frame is not a TwoCellAnchor (no sub-column geometry to recover).
-    /// </summary>
-    private static double ChartColOffsetPt(XDR.GraphicFrame gf)
-    {
-        var anchor = gf.Parent as XDR.TwoCellAnchor;
-        var from = anchor?.FromMarker;
-        var to = anchor?.ToMarker;
-        if (from == null || to == null) return 0;
-        var fromOff = long.TryParse(from.ColumnOffset?.Text, out var fco) ? fco : 0;
-        var toOff = long.TryParse(to.ColumnOffset?.Text, out var tco) ? tco : 0;
-        return (toOff - fromOff) / EmuConverter.EmuPerPointF;
     }
 
     private void RenderExcelChart(StringBuilder sb, XDR.GraphicFrame gf,
@@ -270,39 +366,36 @@ public partial class ExcelHandler
     }
 
     /// <summary>
-    /// Estimate chart size from the TwoCellAnchor parent, using actual column widths when available.
+    /// Estimate chart size from its enclosing anchor (TwoCellAnchor, OneCellAnchor,
+    /// or AbsoluteAnchor), using actual column widths when available.
     /// </summary>
     private static (int widthPt, int heightPt) EstimateChartSize(XDR.GraphicFrame gf,
         Dictionary<int, double>? colWidths = null)
     {
-        var anchor = gf.Parent as XDR.TwoCellAnchor;
-        if (anchor == null) return (450, 263);
+        var anchorEl = FindDrawingAnchor(gf);
+        if (!TryParseDrawingAnchor(anchorEl, out var anchor))
+            return (450, 263);
 
-        var from = anchor.FromMarker;
-        var to = anchor.ToMarker;
-        if (from == null || to == null) return (450, 263);
+        if (anchor.Kind is SheetAnchorKind.OneCell or SheetAnchorKind.Absolute)
+        {
+            if (anchor.ExtentWidthPt <= 0 || anchor.ExtentHeightPt <= 0)
+                return (450, 263);
+            return ((int)Math.Max(Math.Round(anchor.ExtentWidthPt), 225),
+                    (int)Math.Max(Math.Round(anchor.ExtentHeightPt), 150));
+        }
 
-        var fromCol = int.TryParse(from.ColumnId?.Text, out var fc) ? fc : 0;
-        var toCol = int.TryParse(to.ColumnId?.Text, out var tc) ? tc : 0;
-        var fromRow = int.TryParse(from.RowId?.Text, out var fr) ? fr : 0;
-        var toRow = int.TryParse(to.RowId?.Text, out var tr) ? tr : 0;
-
-        var fromColOff = long.TryParse(from.ColumnOffset?.Text, out var fco) ? fco : 0;
-        var toColOff = long.TryParse(to.ColumnOffset?.Text, out var tco) ? tco : 0;
-        var fromRowOff = long.TryParse(from.RowOffset?.Text, out var fro) ? fro : 0;
-        var toRowOff = long.TryParse(to.RowOffset?.Text, out var tro) ? tro : 0;
-
-        // Sum actual column widths; fall back to the grid's default column width
-        // (≈ 44.27pt / 59px) for columns without an explicit width — matching how the
-        // grid renders them. Used only for the inner SVG's max-width/aspect ratio;
-        // the overlay box itself is sized by the grid-aware loop in RenderSheetTable.
+        // TwoCellAnchor: sum actual column widths; fall back to the grid's default
+        // column width (≈ 44.27pt / 59px) for columns without an explicit width —
+        // matching how the grid renders them. Used only for the inner SVG's
+        // max-width/aspect ratio; the overlay box itself is sized by the grid-aware
+        // loop in RenderSheetTable.
         double totalWidth = 0;
-        for (int c = fromCol + 1; c <= toCol; c++)
+        for (int c = anchor.FromCol + 1; c <= anchor.ToCol; c++)
             totalWidth += (colWidths != null && colWidths.TryGetValue(c, out var w)) ? w : ExcelDefaultColWidthPt;
-        totalWidth += (toColOff - fromColOff) / EmuConverter.EmuPerPointF;
+        totalWidth += anchor.ToColOffPt - anchor.FromColOffPt;
 
         // Default row height ~15pt; offsets in EMU (1pt = 12700 EMU)
-        double totalHeight = (toRow - fromRow) * 15.0 + (toRowOff - fromRowOff) / EmuConverter.EmuPerPointF;
+        double totalHeight = (anchor.ToRow - anchor.FromRow) * 15.0 + (anchor.ToRowOffPt - anchor.FromRowOffPt);
 
         return ((int)Math.Max(totalWidth, 225), (int)Math.Max(totalHeight, 150));
     }

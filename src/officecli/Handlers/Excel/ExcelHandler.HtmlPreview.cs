@@ -238,9 +238,9 @@ public partial class ExcelHandler
             sb.AppendLine($"<div class=\"sheet-content{activeClass}\" data-sheet=\"{sheetIdx}\"{dirAttr}>");
             var charts = CollectSheetCharts(worksheetPart, sheetName);
             // Shapes and textboxes (xdr:sp). Reuses the chart overlay
-            // positioning pipeline — same (fromRow,toRow,fromCol,toCol,html)
-            // tuple is consumed by RenderSheetTable to emit an absolutely-
-            // positioned overlay over the sheet grid.
+            // positioning pipeline — same SheetDrawingOverlay record is consumed
+            // by RenderSheetTable to emit an absolutely-positioned overlay over
+            // the sheet grid.
             var shapes = CollectSheetShapes(worksheetPart);
             if (shapes.Count > 0)
                 charts.AddRange(shapes);
@@ -318,7 +318,7 @@ public partial class ExcelHandler
     // ==================== Sheet Rendering ====================
 
     private void RenderSheetTable(StringBuilder sb, string sheetName, WorksheetPart worksheetPart, Stylesheet? stylesheet, RenderStyleArrays renderStyles,
-        List<(int fromRow, int toRow, int fromCol, int toCol, double colOffsetPt, string html)>? charts = null, int sheetIdx = 0,
+        List<SheetDrawingOverlay>? charts = null, int sheetIdx = 0,
         bool showGridLines = true, (int Row, int Col)? ensureCell = null)
     {
         var ws = GetSheet(worksheetPart);
@@ -418,13 +418,46 @@ public partial class ExcelHandler
             if (rowHasCells && rowIdx > maxRow) maxRow = rowIdx;
         }
 
-        // Extend maxRow/maxCol from chart anchors even when no cell data
+        // Row height, hidden row, and hidden column lookups (needed both for
+        // computing oneCellAnchor/absoluteAnchor grid extents below and for rendering)
+        var rowHeights = new Dictionary<int, double>();
+        var hiddenRows = new HashSet<int>();
+        var customHeightRows = new HashSet<int>();
+        foreach (var row in rows)
+        {
+            var rowIdx = (int)(row.RowIndex?.Value ?? 0);
+            if (row.CustomHeight?.Value == true && row.Height?.Value != null)
+            {
+                rowHeights[rowIdx] = row.Height.Value;
+                customHeightRows.Add(rowIdx);
+            }
+            // A row with height 0 is a hidden row in real Excel (mirrors the
+            // hidden-column treatment, which drops width<=0 columns). Emit it
+            // display:none rather than as a ~16px gap. The original row numbers
+            // are preserved (subsequent rows keep their numbers; no renumber).
+            if (row.Hidden?.Value == true
+                || (row.Height?.Value != null && row.Height.Value == 0))
+                hiddenRows.Add(rowIdx);
+        }
+
+        var hiddenCols = new HashSet<int>();
+        foreach (var (colIdx, widthPx) in colWidths)
+        {
+            if (widthPx <= 0) hiddenCols.Add(colIdx);
+        }
+
+        // Extend maxRow/maxCol from chart/shape/picture anchors even when no cell data
+        var rowCap = GetHtmlRowCap();
+        const int colCap = 200;
         if (charts != null)
         {
-            foreach (var (fromRow, toRow, fromCol, toCol, _, _) in charts)
+            foreach (var overlay in charts)
             {
-                if (toRow > maxRow) maxRow = toRow;
-                if (toCol > maxCol) maxCol = toCol;
+                var (endRow, endCol) = ComputeOverlayGridExtent(
+                    overlay, colWidths, hiddenCols, defaultColWidthPt,
+                    rowHeights, hiddenRows, defaultRowHeightPt, rowCap, colCap);
+                if (endRow > maxRow) maxRow = endRow;
+                if (endCol > maxCol) maxCol = endCol;
             }
         }
 
@@ -464,13 +497,6 @@ public partial class ExcelHandler
             return;
         }
 
-        // Extend maxRow/maxCol to include chart anchor ranges
-        if (charts != null)
-            foreach (var (_, toRow, fromCol, toCol, _, _) in charts)
-            {
-                if (toCol > maxCol) maxCol = toCol;
-                if (toRow > maxRow) maxRow = toRow;
-            }
         // Extend maxRow/maxCol to cover an explicitly requested screenshot range
         // (issue #246): its corner cells must exist in the grid or the clip-crop
         // union collapses to whichever corner is inside the used range. Subject
@@ -505,27 +531,6 @@ public partial class ExcelHandler
                 if (colIdx <= maxCol)
                     cellMap[(rowIdx, colIdx)] = cell;
             }
-        }
-
-        // Row height and hidden row lookup
-        var rowHeights = new Dictionary<int, double>();
-        var hiddenRows = new HashSet<int>();
-        var customHeightRows = new HashSet<int>();
-        foreach (var row in rows)
-        {
-            var rowIdx = (int)(row.RowIndex?.Value ?? 0);
-            if (row.CustomHeight?.Value == true && row.Height?.Value != null)
-            {
-                rowHeights[rowIdx] = row.Height.Value;
-                customHeightRows.Add(rowIdx);
-            }
-            // A row with height 0 is a hidden row in real Excel (mirrors the
-            // hidden-column treatment, which drops width<=0 columns). Emit it
-            // display:none rather than as a ~16px gap. The original row numbers
-            // are preserved (subsequent rows keep their numbers; no renumber).
-            if (row.Hidden?.Value == true
-                || (row.Height?.Value != null && row.Height.Value == 0))
-                hiddenRows.Add(rowIdx);
         }
 
         // Rotated-text rows auto-grow in real Excel so the vertical string is
@@ -583,25 +588,12 @@ public partial class ExcelHandler
             }
         }
 
-        // Collect hidden columns
-        var hiddenCols = new HashSet<int>();
-        foreach (var (colIdx, widthPx) in colWidths)
-        {
-            if (widthPx <= 0) hiddenCols.Add(colIdx);
-        }
-
         // Columns without an explicit OOXML <col> width fall through to
         // defaultColWidthPt (Excel's default ~8.43 chars ≈ 44pt). We do NOT
         // auto-fit to content width: real Excel keeps the default column width
         // and lets long text spill into empty right-neighbour cells (see the
         // spill handling in the cell render below). Auto-fitting would grow the
         // column to hold the text, defeating both Excel fidelity and spill.
-
-        // Build chart lookup: fromRow → chart info for inline insertion
-        var chartAtRow = new Dictionary<int, (int toRow, int fromCol, int toCol, string html)>();
-        if (charts != null)
-            foreach (var (fromRow, toRow, fromCol, toCol, _, html) in charts)
-                chartAtRow[fromRow] = (toRow, fromCol, toCol, html);
 
         // Compute total table width so the table sizes to its content (not the wrapper).
         // Without an explicit width, table-layout:fixed inside a flex wrapper shrinks columns
@@ -653,7 +645,7 @@ public partial class ExcelHandler
             }
             else
                 stickyStyle = "";
-            sb.Append($"<th class=\"col-header\" data-path=\"/{HtmlEncode(sheetName)}/col[{colName}]\"{stickyStyle}>{colName}</th>");
+            sb.Append($"<th class=\"col-header\" data-col-idx=\"{c}\" data-path=\"/{HtmlEncode(sheetName)}/col[{colName}]\"{stickyStyle}>{colName}</th>");
         }
         sb.AppendLine("</tr></thead>");
 
@@ -673,63 +665,94 @@ public partial class ExcelHandler
         RenderTbody(sb, ctx);
         sb.AppendLine("</table>");
 
-        // Render charts as absolute-positioned overlays on top of the table grid.
-        // Position is computed from anchor row/col using column widths and row heights.
+        // Render charts, shapes, and pictures as absolute-positioned overlays on top of the table grid.
+        // Position and size honor TwoCellAnchor (from/to markers + EMU offsets),
+        // OneCellAnchor (from marker + EMU offsets + exact ext cx/cy), and
+        // AbsoluteAnchor (pos x/y + exact ext cx/cy).
         if (charts != null)
         {
-            var rowHeaderWidthPt = 30.0; // matches .row-header-col CSS
-            foreach (var (fromRow, toRow, fromCol, toCol, colOffsetPt, html) in charts)
+            const double rowHeaderWidthPt = 30.0; // matches .row-header-col CSS
+            const double headerRowHeightPt = 24.0 * 0.75; // column header row height in pt
+            foreach (var overlay in charts)
             {
-                // Compute left position: sum of column widths from col 1 to fromCol + row header
-                double leftPt = rowHeaderWidthPt;
-                for (int c = 1; c <= fromCol && c <= maxCol; c++)
+                var anchor = overlay.Anchor;
+                var html = overlay.Html;
+                double leftPt, topPt, widthPt, heightPt;
+                int dataFromCol, dataFromRow;
+
+                switch (anchor.Kind)
                 {
-                    if (hiddenCols.Contains(c)) continue;
-                    leftPt += colWidths.TryGetValue(c, out var cw) ? cw : defaultColWidthPt;
+                    case SheetAnchorKind.OneCell:
+                        leftPt = rowHeaderWidthPt + SumTrackSizes(1, anchor.FromCol, maxCol, colWidths, hiddenCols, defaultColWidthPt) + anchor.FromColOffPt;
+                        topPt = headerRowHeightPt + SumTrackSizes(1, anchor.FromRow, maxRow, rowHeights, hiddenRows, defaultRowHeightPt) + anchor.FromRowOffPt;
+                        widthPt = anchor.ExtentWidthPt;
+                        heightPt = anchor.ExtentHeightPt;
+                        dataFromCol = anchor.FromCol;
+                        dataFromRow = anchor.FromRow;
+                        break;
+
+                    case SheetAnchorKind.Absolute:
+                        leftPt = rowHeaderWidthPt + anchor.FromColOffPt;
+                        topPt = headerRowHeightPt + anchor.FromRowOffPt;
+                        widthPt = anchor.ExtentWidthPt;
+                        heightPt = anchor.ExtentHeightPt;
+                        dataFromCol = ComputeStartTrackFromOffsetPt(anchor.FromColOffPt, colWidths, hiddenCols, defaultColWidthPt, maxCol);
+                        dataFromRow = ComputeStartTrackFromOffsetPt(anchor.FromRowOffPt, rowHeights, hiddenRows, defaultRowHeightPt, maxRow);
+                        break;
+
+                    default: // SheetAnchorKind.TwoCell
+                        leftPt = rowHeaderWidthPt + SumTrackSizes(1, anchor.FromCol, maxCol, colWidths, hiddenCols, defaultColWidthPt) + anchor.FromColOffPt;
+                        topPt = headerRowHeightPt + SumTrackSizes(1, anchor.FromRow, maxRow, rowHeights, hiddenRows, defaultRowHeightPt) + anchor.FromRowOffPt;
+                        widthPt = SumTrackSizes(anchor.FromCol + 1, anchor.ToCol, maxCol, colWidths, hiddenCols, defaultColWidthPt)
+                            + (anchor.ToColOffPt - anchor.FromColOffPt);
+                        heightPt = SumTrackSizes(anchor.FromRow + 1, anchor.ToRow, maxRow, rowHeights, hiddenRows, defaultRowHeightPt)
+                            + (anchor.ToRowOffPt - anchor.FromRowOffPt);
+                        dataFromCol = anchor.FromCol;
+                        dataFromRow = anchor.FromRow;
+                        break;
                 }
-                // Compute top position: sum of row heights from row 1 to fromRow + header row (~24px)
-                double topPt = 24.0 * 0.75; // header row height in pt
-                for (int r = 1; r <= fromRow && r <= maxRow; r++)
-                {
-                    if (hiddenRows.Contains(r)) continue;
-                    topPt += rowHeights.TryGetValue(r, out var rh) ? rh : defaultRowHeightPt;
-                }
-                // Compute width/height from anchor span
-                double widthPt = 0;
-                for (int c = fromCol + 1; c <= toCol && c <= maxCol; c++)
-                {
-                    if (hiddenCols.Contains(c)) continue;
-                    widthPt += colWidths.TryGetValue(c, out var cw2) ? cw2 : defaultColWidthPt;
-                }
-                // Add the partial-column EMU offset — the fraction of the from/to
-                // columns the card starts/ends inside, which the whole-column sum
-                // above drops, leaving the card a fraction of a column narrow vs
-                // Excel. The sum above stays the source of truth for the columns
-                // (it alone is hidden-column- and sheet-default-width-aware); only
-                // this sub-column remainder is threaded in. Pictures/shapes pass 0.
-                widthPt += colOffsetPt;
-                double heightPt = 0;
-                for (int r = fromRow + 1; r <= toRow && r <= maxRow; r++)
-                {
-                    if (hiddenRows.Contains(r)) continue;
-                    heightPt += rowHeights.TryGetValue(r, out var rh2) ? rh2 : defaultRowHeightPt;
-                }
-                // Chart-container min-size fallback. Pictures (xdr:pic) must
-                // reflect their true anchor span, not the chart default, so a
-                // small-span picture isn't ballooned to 400x250.
+
+                // Chart-container min-size fallback. Pictures (xdr:pic) — and
+                // shapes with explicit OneCell/Absolute extents — must reflect
+                // their true anchor size rather than ballooning to 400x250.
                 bool isPicture = html.Contains("xlsx-picture");
-                if (!isPicture)
+                bool isShape = html.Contains("xlsx-shape");
+                if (!isPicture && !(isShape && anchor.Kind != SheetAnchorKind.TwoCell))
                 {
                     if (widthPt < 100) widthPt = 400; // fallback min size
                     if (heightPt < 50) heightPt = 250;
                 }
                 else
                 {
-                    // Picture floor so a zero-span anchor still renders visibly.
+                    // Floor so a zero-span / missing-extent anchor still renders visibly.
                     if (widthPt < 1) widthPt = defaultColWidthPt;
                     if (heightPt < 1) heightPt = defaultRowHeightPt;
                 }
-                sb.AppendLine($"<div style=\"position:absolute;left:{leftPt:0.##}pt;top:{topPt:0.##}pt;width:{widthPt:0.##}pt;height:{heightPt:0.##}pt;z-index:10;pointer-events:auto;display:flex\" data-from-col=\"{fromCol}\" data-from-row=\"{fromRow}\">");
+                var inv = System.Globalization.CultureInfo.InvariantCulture;
+                var leftStr = leftPt.ToString("0.##", inv);
+                var topStr = topPt.ToString("0.##", inv);
+                var widthStr = widthPt.ToString("0.##", inv);
+                var heightStr = heightPt.ToString("0.##", inv);
+                var anchorKindAttr = anchor.Kind switch
+                {
+                    SheetAnchorKind.OneCell => "oneCell",
+                    SheetAnchorKind.Absolute => "absolute",
+                    _ => "twoCell",
+                };
+                var extraAnchorAttrs = new StringBuilder();
+                if (anchor.FromColOffPt != 0)
+                    extraAnchorAttrs.Append($" data-from-col-off=\"{anchor.FromColOffPt.ToString("0.##", inv)}\"");
+                if (anchor.FromRowOffPt != 0)
+                    extraAnchorAttrs.Append($" data-from-row-off=\"{anchor.FromRowOffPt.ToString("0.##", inv)}\"");
+                if (anchor.Kind == SheetAnchorKind.TwoCell)
+                {
+                    extraAnchorAttrs.Append($" data-to-col=\"{anchor.ToCol}\" data-to-row=\"{anchor.ToRow}\"");
+                    if (anchor.ToColOffPt != 0)
+                        extraAnchorAttrs.Append($" data-to-col-off=\"{anchor.ToColOffPt.ToString("0.##", inv)}\"");
+                    if (anchor.ToRowOffPt != 0)
+                        extraAnchorAttrs.Append($" data-to-row-off=\"{anchor.ToRowOffPt.ToString("0.##", inv)}\"");
+                }
+                sb.AppendLine($"<div style=\"position:absolute;left:{leftStr}pt;top:{topStr}pt;width:{widthStr}pt;height:{heightStr}pt;z-index:10;pointer-events:auto;display:flex\" data-anchor-kind=\"{anchorKindAttr}\" data-from-col=\"{dataFromCol}\" data-from-row=\"{dataFromRow}\"{extraAnchorAttrs}>");
                 sb.Append(html);
                 sb.AppendLine("</div>");
             }
@@ -739,6 +762,121 @@ public partial class ExcelHandler
         if (truncated)
             sb.AppendLine($"<div class=\"truncation-warning\">Showing {maxRow} of {actualRow} rows, {maxCol} of {actualCol} columns</div>");
         sb.AppendLine("</div>"); // close table-wrapper
+    }
+
+    private static double SumTrackSizes(
+        int start1, int end1, int maxTrack,
+        Dictionary<int, double> explicitSizes,
+        HashSet<int> hiddenTracks,
+        double defaultSizePt)
+    {
+        double total = 0;
+        int limit = Math.Min(end1, maxTrack);
+        for (int i = start1; i <= limit; i++)
+        {
+            if (hiddenTracks.Contains(i)) continue;
+            total += explicitSizes.TryGetValue(i, out var sz) ? sz : defaultSizePt;
+        }
+        return total;
+    }
+
+    private static (int endRow, int endCol) ComputeOverlayGridExtent(
+        SheetDrawingOverlay overlay,
+        Dictionary<int, double> colWidths,
+        HashSet<int> hiddenCols,
+        double defaultColWidthPt,
+        Dictionary<int, double> rowHeights,
+        HashSet<int> hiddenRows,
+        double defaultRowHeightPt,
+        int rowCap,
+        int colCap)
+    {
+        var anchor = overlay.Anchor;
+        if (anchor.Kind == SheetAnchorKind.TwoCell)
+        {
+            int endCol = anchor.ToColOffPt > 0 ? anchor.ToCol + 1 : Math.Max(anchor.FromCol + 1, anchor.ToCol);
+            int endRow = anchor.ToRowOffPt > 0 ? anchor.ToRow + 1 : Math.Max(anchor.FromRow + 1, anchor.ToRow);
+            return (Math.Min(endRow, rowCap), Math.Min(endCol, colCap));
+        }
+
+        bool isPicture = overlay.Html.Contains("xlsx-picture");
+        bool isShape = overlay.Html.Contains("xlsx-shape");
+        double effW = anchor.ExtentWidthPt;
+        double effH = anchor.ExtentHeightPt;
+        if (!isPicture && !isShape)
+        {
+            if (effW < 100) effW = 400;
+            if (effH < 50) effH = 250;
+        }
+        else
+        {
+            if (effW < 1) effW = defaultColWidthPt;
+            if (effH < 1) effH = defaultRowHeightPt;
+        }
+
+        int startCol0 = anchor.Kind == SheetAnchorKind.OneCell ? anchor.FromCol : 0;
+        int startRow0 = anchor.Kind == SheetAnchorKind.OneCell ? anchor.FromRow : 0;
+        int colEnd = ComputeSpanEndTrack(startCol0, anchor.FromColOffPt, effW, colWidths, hiddenCols, defaultColWidthPt, colCap);
+        int rowEnd = ComputeSpanEndTrack(startRow0, anchor.FromRowOffPt, effH, rowHeights, hiddenRows, defaultRowHeightPt, rowCap);
+        return (rowEnd, colEnd);
+    }
+
+    private static int ComputeSpanEndTrack(
+        int startIndex0,
+        double startOffsetPt,
+        double extentPt,
+        Dictionary<int, double> explicitSizes,
+        HashSet<int> hiddenTracks,
+        double defaultSizePt,
+        int cap)
+    {
+        int start1 = Math.Max(1, startIndex0 + 1);
+        double safeDefault = defaultSizePt > 0 ? defaultSizePt : 15.0;
+        double remaining = Math.Max(0, startOffsetPt) + Math.Max(0, extentPt);
+        if (remaining <= 0) return Math.Min(start1, cap);
+
+        int idx = start1;
+        while (idx < cap)
+        {
+            if (hiddenTracks.Contains(idx))
+            {
+                idx++;
+                continue;
+            }
+            double size = explicitSizes.TryGetValue(idx, out var sz) && sz > 0 ? sz : safeDefault;
+            remaining -= size;
+            if (remaining <= 1e-6)
+                break;
+            idx++;
+        }
+        return Math.Min(idx, cap);
+    }
+
+    private static int ComputeStartTrackFromOffsetPt(
+        double offsetPt,
+        Dictionary<int, double> explicitSizes,
+        HashSet<int> hiddenTracks,
+        double defaultSizePt,
+        int maxTrack)
+    {
+        if (offsetPt <= 0) return 0;
+        double safeDefault = defaultSizePt > 0 ? defaultSizePt : 15.0;
+        double remaining = offsetPt;
+        int idx = 1;
+        while (idx < maxTrack)
+        {
+            if (hiddenTracks.Contains(idx))
+            {
+                idx++;
+                continue;
+            }
+            double size = explicitSizes.TryGetValue(idx, out var sz) && sz > 0 ? sz : safeDefault;
+            if (remaining < size)
+                return idx - 1;
+            remaining -= size;
+            idx++;
+        }
+        return Math.Max(0, idx - 1);
     }
 
     // ==================== Merge Map ====================
@@ -4179,16 +4317,118 @@ public partial class ExcelHandler
                 var t = _tabOf(e); if (t) switchSheet(parseInt(t.getAttribute('data-sheet')));
             });
         }
+        function alignSheetOverlays(wrapper) {
+            if (!wrapper) return;
+            var table = wrapper.querySelector('table');
+            if (!table || table.offsetHeight === 0) return;
+            var overlays = wrapper.querySelectorAll(':scope > div[data-anchor-kind]');
+            if (!overlays.length) return;
+            var thead = table.querySelector('thead');
+            var corner = thead ? thead.querySelector('th.corner-cell') : null;
+            var colHeaders = thead ? Array.prototype.slice.call(thead.querySelectorAll('th.col-header[data-col-idx]')) : [];
+            var tbody = table.querySelector('tbody');
+            var rows = tbody ? Array.prototype.slice.call(tbody.querySelectorAll('tr[data-row]')) : [];
+            if (!rows.length || !colHeaders.length) return;
+
+            var wrapRect = wrapper.getBoundingClientRect();
+            var scrollLeft = wrapper.scrollLeft || 0;
+            var scrollTop = wrapper.scrollTop || 0;
+            var ptToPx = 96 / 72;
+
+            var visCols = [];
+            for (var i = 0; i < colHeaders.length; i++) {
+                var ch = colHeaders[i];
+                var cIdx = parseInt(ch.getAttribute('data-col-idx'), 10);
+                var cr = ch.getBoundingClientRect();
+                if (!isNaN(cIdx) && cr.width > 0)
+                    visCols.push({ idx: cIdx, left: cr.left - wrapRect.left + scrollLeft, right: cr.right - wrapRect.left + scrollLeft });
+            }
+            var visRows = [];
+            for (var j = 0; j < rows.length; j++) {
+                var tr = rows[j];
+                var rr = tr.getBoundingClientRect();
+                if (rr.height === 0) continue;
+                var dr = tr.getAttribute('data-row') || '';
+                var dash = dr.lastIndexOf('-');
+                var rIdx = parseInt(dash >= 0 ? dr.slice(dash + 1) : dr, 10);
+                if (!isNaN(rIdx))
+                    visRows.push({ idx: rIdx, top: rr.top - wrapRect.top + scrollTop, bottom: rr.bottom - wrapRect.top + scrollTop });
+            }
+            if (!visCols.length || !visRows.length) return;
+
+            var gridOriginLeft = corner
+                ? (corner.getBoundingClientRect().right - wrapRect.left + scrollLeft)
+                : visCols[0].left;
+            var gridOriginTop = thead
+                ? (thead.getBoundingClientRect().bottom - wrapRect.top + scrollTop)
+                : visRows[0].top;
+
+            function colLeftPx(col0) {
+                var target = col0 + 1;
+                for (var k = 0; k < visCols.length; k++) {
+                    if (visCols[k].idx >= target) return visCols[k].left;
+                }
+                var last = visCols[visCols.length - 1];
+                return last.right + Math.max(0, target - last.idx - 1) * 59;
+            }
+            function rowTopPx(row0) {
+                var target = row0 + 1;
+                for (var k = 0; k < visRows.length; k++) {
+                    if (visRows[k].idx >= target) return visRows[k].top;
+                }
+                var last = visRows[visRows.length - 1];
+                return last.bottom + Math.max(0, target - last.idx - 1) * 20;
+            }
+
+            overlays.forEach(function(ov) {
+                if (ov.dataset.aligned === '1') return;
+                var kind = ov.getAttribute('data-anchor-kind');
+                var fColOff = (parseFloat(ov.getAttribute('data-from-col-off')) || 0) * ptToPx;
+                var fRowOff = (parseFloat(ov.getAttribute('data-from-row-off')) || 0) * ptToPx;
+                if (kind === 'oneCell') {
+                    var fc = parseInt(ov.getAttribute('data-from-col'), 10) || 0;
+                    var fr = parseInt(ov.getAttribute('data-from-row'), 10) || 0;
+                    ov.style.left = (colLeftPx(fc) + fColOff).toFixed(2) + 'px';
+                    ov.style.top = (rowTopPx(fr) + fRowOff).toFixed(2) + 'px';
+                } else if (kind === 'absolute') {
+                    ov.style.left = (gridOriginLeft + fColOff).toFixed(2) + 'px';
+                    ov.style.top = (gridOriginTop + fRowOff).toFixed(2) + 'px';
+                } else if (kind === 'twoCell') {
+                    var fc2 = parseInt(ov.getAttribute('data-from-col'), 10) || 0;
+                    var fr2 = parseInt(ov.getAttribute('data-from-row'), 10) || 0;
+                    var tc2 = parseInt(ov.getAttribute('data-to-col'), 10) || 0;
+                    var tr2 = parseInt(ov.getAttribute('data-to-row'), 10) || 0;
+                    var tColOff = (parseFloat(ov.getAttribute('data-to-col-off')) || 0) * ptToPx;
+                    var tRowOff = (parseFloat(ov.getAttribute('data-to-row-off')) || 0) * ptToPx;
+                    var l = colLeftPx(fc2) + fColOff;
+                    var t = rowTopPx(fr2) + fRowOff;
+                    var r = colLeftPx(tc2) + tColOff;
+                    var b = rowTopPx(tr2) + tRowOff;
+                    ov.style.left = l.toFixed(2) + 'px';
+                    ov.style.top = t.toFixed(2) + 'px';
+                    var w = r - l;
+                    var h = b - t;
+                    var isPic = !!ov.querySelector('.xlsx-picture');
+                    var minW = isPic ? 1 : 100 * ptToPx;
+                    var minH = isPic ? 1 : 50 * ptToPx;
+                    if (w >= minW) ov.style.width = w.toFixed(2) + 'px';
+                    if (h >= minH) ov.style.height = h.toFixed(2) + 'px';
+                }
+                ov.dataset.aligned = '1';
+            });
+        }
         function switchSheet(idx) {
             document.querySelectorAll('.sheet-tab').forEach(function(t) {
                 t.classList.toggle('active', parseInt(t.getAttribute('data-sheet')) === idx);
             });
             document.querySelectorAll('.sheet-content').forEach(function(c) {
-                c.classList.toggle('active', parseInt(c.getAttribute('data-sheet')) === idx);
+                var active = parseInt(c.getAttribute('data-sheet')) === idx;
+                c.classList.toggle('active', active);
+                if (active) alignSheetOverlays(c.querySelector('.table-wrapper'));
             });
             window.scrollTo(0, 0);
         }
-        // Fix frozen row sticky top values using actual rendered heights
+        // Fix frozen row sticky top values using actual rendered heights, then align overlays
         document.querySelectorAll('.table-wrapper table').forEach(function(table) {
             var thead = table.querySelector('thead');
             if (!thead) return;
@@ -4201,6 +4441,7 @@ public partial class ExcelHandler
                 });
                 cumTop += tr.offsetHeight;
             });
+            alignSheetOverlays(table.parentElement);
         });
         """;
 

@@ -18,13 +18,13 @@ namespace OfficeCli.Handlers;
 public partial class ExcelHandler
 {
     /// <summary>
-    /// Pre-render all xdr:sp shapes / textboxes and return them with their
-    /// anchor row/col positions (same tuple shape as CollectSheetCharts so the
-    /// existing overlay positioning code can consume the result).
+    /// Pre-render all xdr:sp shapes / textboxes and return them with their parsed
+    /// anchor geometry (TwoCellAnchor, OneCellAnchor, or AbsoluteAnchor) so the
+    /// shared overlay positioning pipeline in RenderSheetTable renders them accurately.
     /// </summary>
-    private List<(int fromRow, int toRow, int fromCol, int toCol, double colOffsetPt, string html)> CollectSheetShapes(WorksheetPart worksheetPart)
+    private List<SheetDrawingOverlay> CollectSheetShapes(WorksheetPart worksheetPart)
     {
-        var result = new List<(int fromRow, int toRow, int fromCol, int toCol, double colOffsetPt, string html)>();
+        var result = new List<SheetDrawingOverlay>();
         var drawingsPart = worksheetPart.DrawingsPart;
         if (drawingsPart?.WorksheetDrawing == null) return result;
 
@@ -34,35 +34,12 @@ public partial class ExcelHandler
             var shape = anchor.Elements<XDR.Shape>().FirstOrDefault();
             if (shape == null) continue;
 
-            int fromRow = 0, toRow = 0, fromCol = 0, toCol = 0;
-            if (anchor is XDR.TwoCellAnchor tca)
-            {
-                int.TryParse(tca.FromMarker?.RowId?.Text, out fromRow);
-                int.TryParse(tca.ToMarker?.RowId?.Text, out toRow);
-                int.TryParse(tca.FromMarker?.ColumnId?.Text, out fromCol);
-                int.TryParse(tca.ToMarker?.ColumnId?.Text, out toCol);
-            }
-            else if (anchor is XDR.OneCellAnchor oca)
-            {
-                int.TryParse(oca.FromMarker?.RowId?.Text, out fromRow);
-                int.TryParse(oca.FromMarker?.ColumnId?.Text, out fromCol);
-                // Approximate to-row/col from ext (EMU) — used only for sizing
-                var cx = oca.Extent?.Cx?.Value ?? 0;
-                var cy = oca.Extent?.Cy?.Value ?? 0;
-                toCol = fromCol + Math.Max(1, (int)(cx / EmuConverter.EmuPerInchF * 8)); // rough
-                toRow = fromRow + Math.Max(1, (int)(cy / EmuConverter.EmuPerInchF * 6));
-            }
-            else
-            {
-                // AbsoluteAnchor or unsupported — skip
+            if (!TryParseDrawingAnchor(anchor, out var parsed))
                 continue;
-            }
 
             var sb = new StringBuilder();
             RenderShape(sb, shape);
-            // 0 offset: shapes fill their anchor box via the overlay loop's
-            // whole-column sum (no sub-column remainder threaded for shapes).
-            result.Add((fromRow, toRow, fromCol, toCol, 0.0, sb.ToString()));
+            result.Add(new SheetDrawingOverlay(parsed, sb.ToString()));
         }
 
         return result;
