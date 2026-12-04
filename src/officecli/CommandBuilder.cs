@@ -1573,6 +1573,13 @@ static partial class CommandBuilder
                             slimWriter.WriteString("error", r.Error);
                             if (r.Code != null)
                                 slimWriter.WriteString("code", r.Code);
+                            if (r.Suggestion != null)
+                                slimWriter.WriteString("suggestion", r.Suggestion);
+                            if (r.ValidValues is { Length: > 0 })
+                            {
+                                slimWriter.WritePropertyName("validValues");
+                                System.Text.Json.JsonSerializer.Serialize(slimWriter, r.ValidValues, OfficeCli.Core.AppJsonContext.Default.StringArray);
+                            }
                             if (r.Item != null)
                             {
                                 slimWriter.WritePropertyName("item");
@@ -1616,6 +1623,8 @@ static partial class CommandBuilder
                 else
                 {
                     @out.WriteLine($"{prefix}ERROR: {r.Error}");
+                    if (!string.IsNullOrEmpty(r.Suggestion))
+                        @out.WriteLine($"  HINT: {r.Suggestion}");
                 }
                 if (r.Warnings is { Count: > 0 })
                     foreach (var warning in r.Warnings)

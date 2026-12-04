@@ -121,6 +121,7 @@ static partial class CommandBuilder
             }
             catch (Exception ex)
             {
+                var (suggestion, validValues) = BuildBatchErrorHint(item, ex);
                 results.Add(new BatchResult
                 {
                     Index = bi,
@@ -128,6 +129,8 @@ static partial class CommandBuilder
                     Item = item,
                     Error = ex.Message,
                     Code = OfficeCli.Core.OutputFormatter.InferErrorCode(ex),
+                    Suggestion = suggestion,
+                    ValidValues = validValues,
                     Warnings = OfficeCli.Core.WarningContext.End(),
                 });
                 if (stopOnError) break;
@@ -153,6 +156,63 @@ static partial class CommandBuilder
             }
         }
         return results;
+    }
+
+    private static readonly string[] ValidBatchCommands =
+    [
+        "meta", "get", "query", "set", "add", "import", "remove", "move",
+        "swap", "view", "raw", "raw-set", "add-part", "validate"
+    ];
+
+    /// <summary>
+    /// Produce minimal, self-healing schema/recovery hints for failed batch
+    /// items so calling agents can fix missing fields, invalid command verbs,
+    /// or duplicate sheet names in a single retry instead of guessing.
+    /// </summary>
+    internal static (string? Suggestion, string[]? ValidValues) BuildBatchErrorHint(BatchItem item, Exception ex)
+    {
+        if (ex is OfficeCli.Core.CliException cliEx
+            && (!string.IsNullOrWhiteSpace(cliEx.Suggestion) || cliEx.ValidValues is { Length: > 0 }))
+        {
+            return (cliEx.Suggestion, cliEx.ValidValues);
+        }
+
+        var cmd = (item.Command ?? "").Trim().ToLowerInvariant();
+        var msg = ex.Message ?? "";
+
+        if (string.IsNullOrEmpty(cmd) || msg.StartsWith("Unknown command:", StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                "Required field: \"command\". Example: {\"command\":\"set\",\"path\":\"/Sheet1/A1\",\"props\":{\"value\":\"hello\"}}.",
+                ValidBatchCommands);
+        }
+
+        if (msg.Contains("already exists", StringComparison.OrdinalIgnoreCase)
+            && cmd == "add"
+            && string.Equals(item.Type, "sheet", StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                "Sheet already exists — omit the duplicate `add` sheet step and use `set` on the existing sheet, or choose a unique `props.name`.",
+                null);
+        }
+
+        if (msg.Contains("requires '", StringComparison.OrdinalIgnoreCase))
+        {
+            var schema = cmd switch
+            {
+                "add" => "Required fields for 'add': \"parent\" (e.g. \"/\", \"/body\", \"/slide[1]\") and \"type\" (or \"from\"). Optional: \"props\", \"index\"/\"before\"/\"after\".",
+                "set" => "Required fields for 'set': \"path\" and \"props\" (object of key->string).",
+                "remove" => "Required field for 'remove': \"path\".",
+                "move" => "Required fields for 'move': \"path\" and one of \"to\" / \"before\" / \"after\" / \"index\".",
+                "swap" => "Required fields for 'swap': \"path\" and \"to\".",
+                "raw" => "Required field for 'raw': \"part\" (e.g. \"/document\", \"/presentation\", \"/sheet[1]\").",
+                "add-part" => "Required fields for 'add-part': \"parent\", \"type\", and \"props\".",
+                _ => null
+            };
+            if (schema != null) return (schema, null);
+        }
+
+        return (null, null);
     }
 
     /// <summary>

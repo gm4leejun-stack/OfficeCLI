@@ -245,6 +245,10 @@ public class BatchResult
     /// consumers fall back to the Error text. Purely additive field.
     /// </summary>
     public string? Code { get; set; }
+    /// <summary>Self-healing schema or recovery hint for a failed batch item. Purely additive.</summary>
+    public string? Suggestion { get; set; }
+    /// <summary>Allowed values (e.g. valid batch command verbs or property values) when the failure is an enum/schema mismatch.</summary>
+    public string[]? ValidValues { get; set; }
     /// <summary>The original batch item, included when the command fails so the agent can inspect/retry.</summary>
     public BatchItem? Item { get; set; }
     /// <summary>Advisory diagnostics produced while executing this item.</summary>
@@ -267,6 +271,9 @@ internal class BatchResultConverter : JsonConverter<BatchResult>
         if (root.TryGetProperty("output", out var outp)) result.Output = outp.ValueKind == JsonValueKind.String ? outp.GetString() : outp.GetRawText();
         if (root.TryGetProperty("error", out var err)) result.Error = err.GetString();
         if (root.TryGetProperty("code", out var cod)) result.Code = cod.GetString();
+        if (root.TryGetProperty("suggestion", out var sug)) result.Suggestion = sug.GetString();
+        if (root.TryGetProperty("validValues", out var vv))
+            result.ValidValues = JsonSerializer.Deserialize(vv.GetRawText(), OfficeCli.Core.AppJsonContext.Default.StringArray);
         if (root.TryGetProperty("item", out var itm)) result.Item = JsonSerializer.Deserialize(itm.GetRawText(), BatchJsonContext.Default.BatchItem);
         if (root.TryGetProperty("warnings", out var wrn))
             result.Warnings = JsonSerializer.Deserialize(wrn.GetRawText(), OfficeCli.Core.AppJsonContext.Default.ListCliWarning);
@@ -297,6 +304,13 @@ internal class BatchResultConverter : JsonConverter<BatchResult>
             writer.WriteString("error", value.Error);
             if (value.Code != null)
                 writer.WriteString("code", value.Code);
+            if (value.Suggestion != null)
+                writer.WriteString("suggestion", value.Suggestion);
+            if (value.ValidValues is { Length: > 0 })
+            {
+                writer.WritePropertyName("validValues");
+                JsonSerializer.Serialize(writer, value.ValidValues, OfficeCli.Core.AppJsonContext.Default.StringArray);
+            }
             if (value.Item != null)
             {
                 writer.WritePropertyName("item");
