@@ -1057,76 +1057,129 @@ public partial class ExcelHandler
             if (limit.HasValue && issues.Count >= limit.Value) return;
             if (wsPart.DrawingsPart is not { } dp) continue;
 
-            // Collect 0-based (col, row) coordinates of non-empty cells on this sheet.
-            var populatedCells = new List<(int Col, int Row, string Ref)>();
-            if (scanDataOverlap)
+            // Extract real worksheet column widths and row heights so OneCellAnchor
+            // and AbsoluteAnchor resolve to the exact same cell spans as HTML preview.
+            var ws = GetSheet(wsPart);
+            var sheetFmtPr = ws.GetFirstChild<SheetFormatProperties>();
+            double defaultColWidthPt = sheetFmtPr?.DefaultColumnWidth?.Value != null
+                ? sheetFmtPr.DefaultColumnWidth.Value * ColWidthCharToPt
+                : ExcelDefaultColWidthPt;
+            double defaultRowHeightPt = sheetFmtPr?.DefaultRowHeight?.Value ?? 15.0;
+            var colWidths = new Dictionary<int, double>();
+            var hiddenCols = new HashSet<int>();
+            var rowHeights = new Dictionary<int, double>();
+            var hiddenRows = new HashSet<int>();
+
+            if (scanDataOverlap || scanChartOverlap)
             {
-                var sheetData = GetSheet(wsPart).GetFirstChild<SheetData>();
-                if (sheetData != null)
+                foreach (var cols in ws.Elements<Columns>())
                 {
-                    foreach (var row in sheetData.Elements<Row>())
+                    foreach (var col in cols.Elements<Column>())
                     {
-                        foreach (var cell in row.Elements<Cell>())
+                        uint min = col.Min?.Value ?? 0;
+                        uint max = Math.Min(col.Max?.Value ?? 0, 1024U);
+                        if (min == 0 || max < min) continue;
+                        bool isHidden = col.Hidden?.Value == true;
+                        double? wPt = col.Width?.Value > 0 ? col.Width.Value * ColWidthCharToPt : null;
+                        for (uint c = min; c <= max; c++)
                         {
-                            var text = cell.CellValue?.Text ?? cell.InlineString?.InnerText;
-                            if (string.IsNullOrWhiteSpace(text) && cell.CellFormula == null) continue;
-                            var cellRef = cell.CellReference?.Value;
-                            if (string.IsNullOrEmpty(cellRef)) continue;
-                            var (colStr, rowNum) = ParseCellReference(cellRef.ToUpperInvariant());
-                            int col0 = ColumnNameToIndex(colStr) - 1;
-                            int row0 = rowNum - 1;
-                            if (col0 >= 0 && row0 >= 0)
-                                populatedCells.Add((col0, row0, cellRef));
+                            if (isHidden) hiddenCols.Add((int)c);
+                            else if (wPt.HasValue) colWidths[(int)c] = wPt.Value;
                         }
                     }
                 }
             }
 
-            // Collect anchored chart bounding boxes (0-based inclusive cell coords).
+            // Collect 0-based (col, row) coordinates of non-empty cells on this sheet.
+            var populatedCells = new List<(int Col, int Row, string Ref)>();
+            var sheetData = ws.GetFirstChild<SheetData>();
+            if (sheetData != null && (scanDataOverlap || scanChartOverlap))
+            {
+                foreach (var row in sheetData.Elements<Row>())
+                {
+                    if (row.RowIndex?.Value is uint rIdx && rIdx > 0)
+                    {
+                        if (row.Hidden?.Value == true) hiddenRows.Add((int)rIdx);
+                        else if (row.Height?.Value > 0) rowHeights[(int)rIdx] = row.Height.Value;
+                    }
+                    if (!scanDataOverlap) continue;
+                    foreach (var cell in row.Elements<Cell>())
+                    {
+                        var text = cell.CellValue?.Text ?? cell.InlineString?.InnerText;
+                        if (string.IsNullOrWhiteSpace(text) && cell.CellFormula == null) continue;
+                        var cellRef = cell.CellReference?.Value;
+                        if (string.IsNullOrEmpty(cellRef)) continue;
+                        var (colStr, rowNum) = ParseCellReference(cellRef.ToUpperInvariant());
+                        int col0 = ColumnNameToIndex(colStr) - 1;
+                        int row0 = rowNum - 1;
+                        if (col0 >= 0 && row0 >= 0)
+                            populatedCells.Add((col0, row0, cellRef));
+                    }
+                }
+            }
+
+            // Walk anchored charts in WorksheetDrawing order so chart[N] indices match
+            // across overlap and series-title diagnostics.
             var chartBoxes = new List<(int Index, int C1, int R1, int C2, int R2)>();
-            if ((scanDataOverlap || scanChartOverlap) && dp.WorksheetDrawing != null)
+            var orderedChartParts = new List<(int Index, ChartPart Part)>();
+            if (dp.WorksheetDrawing != null)
             {
                 int chartIdx = 0;
                 foreach (var anchor in dp.WorksheetDrawing.ChildElements)
                 {
-                    if (!anchor.Descendants<C.ChartReference>().Any()) continue;
-                    int c1, r1, c2, r2;
-                    if (anchor is Xdr.TwoCellAnchor two)
+                    var chartRef = anchor.Descendants<C.ChartReference>().FirstOrDefault();
+                    if (chartRef == null) continue;
+                    chartIdx++;
+
+                    if (scanMissingTitle && !string.IsNullOrEmpty(chartRef.Id?.Value))
                     {
-                        var from = two.FromMarker;
-                        var to = two.ToMarker;
-                        if (from == null || to == null) continue;
-                        if (!int.TryParse(from.ColumnId?.Text, out c1)) continue;
-                        if (!int.TryParse(from.RowId?.Text, out r1)) continue;
-                        if (!int.TryParse(to.ColumnId?.Text, out int c2Raw)) continue;
-                        if (!int.TryParse(to.RowId?.Text, out int r2Raw)) continue;
-                        long.TryParse(to.ColumnOffset?.Text, out long c2Off);
-                        long.TryParse(to.RowOffset?.Text, out long r2Off);
-                        c2 = c2Off > 0 ? c2Raw : Math.Max(c1, c2Raw - 1);
-                        r2 = r2Off > 0 ? r2Raw : Math.Max(r1, r2Raw - 1);
-                    }
-                    else if (anchor is Xdr.OneCellAnchor one)
-                    {
-                        var from = one.FromMarker;
-                        var ext = one.Extent;
-                        if (from == null || ext?.Cx == null || ext?.Cy == null) continue;
-                        if (!int.TryParse(from.ColumnId?.Text, out c1)) continue;
-                        if (!int.TryParse(from.RowId?.Text, out r1)) continue;
-                        // Approximate default Excel cell dimensions (64px ≈ 609600 EMU col, 20px ≈ 190500 EMU row).
-                        int colSpan = Math.Max(1, (int)Math.Ceiling(ext.Cx.Value / 609600.0));
-                        int rowSpan = Math.Max(1, (int)Math.Ceiling(ext.Cy.Value / 190500.0));
-                        c2 = c1 + colSpan - 1;
-                        r2 = r1 + rowSpan - 1;
-                    }
-                    else
-                    {
-                        continue;
+                        try
+                        {
+                            if (dp.GetPartById(chartRef.Id.Value) is ChartPart cp)
+                                orderedChartParts.Add((chartIdx, cp));
+                        }
+                        catch { /* broken rel is reported separately */ }
                     }
 
-                    chartIdx++;
+                    if (!scanDataOverlap && !scanChartOverlap) continue;
+                    if (!TryParseDrawingAnchor(anchor, out var parsed)) continue;
+
+                    int c1, r1, c2, r2;
+                    switch (parsed.Kind)
+                    {
+                        case SheetAnchorKind.TwoCell:
+                            c1 = parsed.FromCol;
+                            r1 = parsed.FromRow;
+                            c2 = parsed.ToColOffPt > 0 ? parsed.ToCol : Math.Max(c1, parsed.ToCol - 1);
+                            r2 = parsed.ToRowOffPt > 0 ? parsed.ToRow : Math.Max(r1, parsed.ToRow - 1);
+                            break;
+                        case SheetAnchorKind.OneCell:
+                        {
+                            double wPt = parsed.ExtentWidthPt > 0 ? parsed.ExtentWidthPt : defaultColWidthPt;
+                            double hPt = parsed.ExtentHeightPt > 0 ? parsed.ExtentHeightPt : defaultRowHeightPt;
+                            c1 = parsed.FromCol;
+                            r1 = parsed.FromRow;
+                            c2 = Math.Max(c1, ComputeSpanEndTrack(c1, parsed.FromColOffPt, wPt, colWidths, hiddenCols, defaultColWidthPt, 1024) - 1);
+                            r2 = Math.Max(r1, ComputeSpanEndTrack(r1, parsed.FromRowOffPt, hPt, rowHeights, hiddenRows, defaultRowHeightPt, 10000) - 1);
+                            break;
+                        }
+                        case SheetAnchorKind.Absolute:
+                        {
+                            double wPt = parsed.ExtentWidthPt > 0 ? parsed.ExtentWidthPt : defaultColWidthPt;
+                            double hPt = parsed.ExtentHeightPt > 0 ? parsed.ExtentHeightPt : defaultRowHeightPt;
+                            c1 = ComputeStartTrackFromOffsetPt(parsed.FromColOffPt, colWidths, hiddenCols, defaultColWidthPt, 1024);
+                            r1 = ComputeStartTrackFromOffsetPt(parsed.FromRowOffPt, rowHeights, hiddenRows, defaultRowHeightPt, 10000);
+                            c2 = Math.Max(c1, ComputeSpanEndTrack(0, parsed.FromColOffPt, wPt, colWidths, hiddenCols, defaultColWidthPt, 1024) - 1);
+                            r2 = Math.Max(r1, ComputeSpanEndTrack(0, parsed.FromRowOffPt, hPt, rowHeights, hiddenRows, defaultRowHeightPt, 10000) - 1);
+                            break;
+                        }
+                        default:
+                            continue;
+                    }
+
                     chartBoxes.Add((chartIdx, c1, r1, c2, r2));
 
-                    if (populatedCells.Count > 0 && (!limit.HasValue || issues.Count < limit.Value))
+                    if (scanDataOverlap && populatedCells.Count > 0 && (!limit.HasValue || issues.Count < limit.Value))
                     {
                         var overlapped = populatedCells
                             .Where(p => p.Col >= c1 && p.Col <= c2 && p.Row >= r1 && p.Row <= r2)
@@ -1180,18 +1233,29 @@ public partial class ExcelHandler
             }
 
             // Missing series title check (<c:ser> without non-empty <c:tx>).
+            // Skip category-legend chart types (pie/doughnut/ofPie) where Excel's
+            // legend renders category names (<c:cat>) rather than series titles.
             if (scanMissingTitle)
             {
-                int cpIdx = 0;
-                foreach (var cp in dp.ChartParts)
+                if (orderedChartParts.Count == 0)
                 {
-                    cpIdx++;
+                    int fallbackIdx = 0;
+                    foreach (var cp in dp.ChartParts)
+                        orderedChartParts.Add((++fallbackIdx, cp));
+                }
+
+                foreach (var (cpIdx, cp) in orderedChartParts)
+                {
                     if (cp.ChartSpace == null) continue;
                     int serIdx = 0;
                     foreach (var ser in cp.ChartSpace.Descendants().Where(e => e.LocalName == "ser"))
                     {
                         if (limit.HasValue && issues.Count >= limit.Value) break;
                         serIdx++;
+                        var parentChartType = ser.Parent?.LocalName ?? "";
+                        if (parentChartType is "pieChart" or "pie3DChart" or "doughnutChart" or "ofPieChart")
+                            continue;
+
                         var tx = ser.Elements().FirstOrDefault(e => e.LocalName == "tx");
                         bool hasTitle = tx != null && (
                             tx.Descendants().Any(e => e.LocalName == "f" && !string.IsNullOrWhiteSpace(e.InnerText))
