@@ -975,7 +975,7 @@ public partial class ExcelHandler
         // Chart layout overlap & missing series title checks (xlsx-only, universal OOXML invariants).
         if (!limit.HasValue || issues.Count < limit.Value)
         {
-            CheckChartLayoutAndSeriesIssues(ref issueNum, issues, limit);
+            CheckChartLayoutAndSeriesIssues(ref issueNum, issues, limit, ShouldScan);
         }
 
         // Subtype / type filter (mirrors WordHandler.ViewAsIssues). xlsx
@@ -1041,8 +1041,17 @@ public partial class ExcelHandler
     /// 2. Two charts' TwoCellAnchor bounding rectangles overlap on the same sheet.
     /// 3. A chart series (&lt;c:ser&gt;) lacks a &lt;c:tx&gt; title (renders as '?' in legends).
     /// </summary>
-    private void CheckChartLayoutAndSeriesIssues(ref int issueNum, List<DocumentIssue> issues, int? limit)
+    private void CheckChartLayoutAndSeriesIssues(
+        ref int issueNum,
+        List<DocumentIssue> issues,
+        int? limit,
+        Func<string, IssueType, bool> shouldScan)
     {
+        bool scanDataOverlap = shouldScan(Core.IssueSubtypes.ChartOverlapsData, IssueType.Format);
+        bool scanChartOverlap = shouldScan(Core.IssueSubtypes.ChartOverlapsChart, IssueType.Format);
+        bool scanMissingTitle = shouldScan(Core.IssueSubtypes.ChartSeriesMissingTitle, IssueType.Content);
+        if (!scanDataOverlap && !scanChartOverlap && !scanMissingTitle) return;
+
         foreach (var (sheetName, wsPart) in CachedWorksheets())
         {
             if (limit.HasValue && issues.Count >= limit.Value) return;
@@ -1050,29 +1059,32 @@ public partial class ExcelHandler
 
             // Collect 0-based (col, row) coordinates of non-empty cells on this sheet.
             var populatedCells = new List<(int Col, int Row, string Ref)>();
-            var sheetData = GetSheet(wsPart).GetFirstChild<SheetData>();
-            if (sheetData != null)
+            if (scanDataOverlap)
             {
-                foreach (var row in sheetData.Elements<Row>())
+                var sheetData = GetSheet(wsPart).GetFirstChild<SheetData>();
+                if (sheetData != null)
                 {
-                    foreach (var cell in row.Elements<Cell>())
+                    foreach (var row in sheetData.Elements<Row>())
                     {
-                        var text = cell.CellValue?.Text ?? cell.InlineString?.InnerText;
-                        if (string.IsNullOrWhiteSpace(text) && cell.CellFormula == null) continue;
-                        var cellRef = cell.CellReference?.Value;
-                        if (string.IsNullOrEmpty(cellRef)) continue;
-                        var (colStr, rowNum) = ParseCellReference(cellRef.ToUpperInvariant());
-                        int col0 = ColumnNameToIndex(colStr) - 1;
-                        int row0 = rowNum - 1;
-                        if (col0 >= 0 && row0 >= 0)
-                            populatedCells.Add((col0, row0, cellRef));
+                        foreach (var cell in row.Elements<Cell>())
+                        {
+                            var text = cell.CellValue?.Text ?? cell.InlineString?.InnerText;
+                            if (string.IsNullOrWhiteSpace(text) && cell.CellFormula == null) continue;
+                            var cellRef = cell.CellReference?.Value;
+                            if (string.IsNullOrEmpty(cellRef)) continue;
+                            var (colStr, rowNum) = ParseCellReference(cellRef.ToUpperInvariant());
+                            int col0 = ColumnNameToIndex(colStr) - 1;
+                            int row0 = rowNum - 1;
+                            if (col0 >= 0 && row0 >= 0)
+                                populatedCells.Add((col0, row0, cellRef));
+                        }
                     }
                 }
             }
 
             // Collect anchored chart bounding boxes (0-based inclusive cell coords).
             var chartBoxes = new List<(int Index, int C1, int R1, int C2, int R2)>();
-            if (dp.WorksheetDrawing != null)
+            if ((scanDataOverlap || scanChartOverlap) && dp.WorksheetDrawing != null)
             {
                 int chartIdx = 0;
                 foreach (var anchor in dp.WorksheetDrawing.ChildElements)
@@ -1139,58 +1151,64 @@ public partial class ExcelHandler
                 }
 
                 // Pairwise chart overlap check on the same worksheet.
-                for (int i = 0; i < chartBoxes.Count; i++)
+                if (scanChartOverlap)
                 {
-                    for (int j = i + 1; j < chartBoxes.Count; j++)
+                    for (int i = 0; i < chartBoxes.Count; i++)
                     {
-                        if (limit.HasValue && issues.Count >= limit.Value) break;
-                        var a = chartBoxes[i];
-                        var b = chartBoxes[j];
-                        bool intersects = a.C1 <= b.C2 && b.C1 <= a.C2 && a.R1 <= b.R2 && b.R1 <= a.R2;
-                        if (intersects)
+                        for (int j = i + 1; j < chartBoxes.Count; j++)
                         {
-                            issues.Add(new DocumentIssue
+                            if (limit.HasValue && issues.Count >= limit.Value) break;
+                            var a = chartBoxes[i];
+                            var b = chartBoxes[j];
+                            bool intersects = a.C1 <= b.C2 && b.C1 <= a.C2 && a.R1 <= b.R2 && b.R1 <= a.R2;
+                            if (intersects)
                             {
-                                Id = $"F{++issueNum}",
-                                Type = IssueType.Format,
-                                Subtype = Core.IssueSubtypes.ChartOverlapsChart,
-                                Severity = IssueSeverity.Warning,
-                                Path = $"/{sheetName}/chart[{b.Index}]",
-                                Message = $"Chart overlaps /{sheetName}/chart[{a.Index}]",
-                                Suggestion = "Place each chart in a non-overlapping anchor range."
-                            });
+                                issues.Add(new DocumentIssue
+                                {
+                                    Id = $"F{++issueNum}",
+                                    Type = IssueType.Format,
+                                    Subtype = Core.IssueSubtypes.ChartOverlapsChart,
+                                    Severity = IssueSeverity.Warning,
+                                    Path = $"/{sheetName}/chart[{b.Index}]",
+                                    Message = $"Chart overlaps /{sheetName}/chart[{a.Index}]",
+                                    Suggestion = "Place each chart in a non-overlapping anchor range."
+                                });
+                            }
                         }
                     }
                 }
             }
 
             // Missing series title check (<c:ser> without non-empty <c:tx>).
-            int cpIdx = 0;
-            foreach (var cp in dp.ChartParts)
+            if (scanMissingTitle)
             {
-                cpIdx++;
-                if (cp.ChartSpace == null) continue;
-                int serIdx = 0;
-                foreach (var ser in cp.ChartSpace.Descendants().Where(e => e.LocalName == "ser"))
+                int cpIdx = 0;
+                foreach (var cp in dp.ChartParts)
                 {
-                    if (limit.HasValue && issues.Count >= limit.Value) break;
-                    serIdx++;
-                    var tx = ser.Elements().FirstOrDefault(e => e.LocalName == "tx");
-                    bool hasTitle = tx != null && (
-                        tx.Descendants().Any(e => e.LocalName == "f" && !string.IsNullOrWhiteSpace(e.InnerText))
-                        || tx.Descendants().Any(e => e.LocalName == "v" && !string.IsNullOrWhiteSpace(e.InnerText)));
-                    if (!hasTitle)
+                    cpIdx++;
+                    if (cp.ChartSpace == null) continue;
+                    int serIdx = 0;
+                    foreach (var ser in cp.ChartSpace.Descendants().Where(e => e.LocalName == "ser"))
                     {
-                        issues.Add(new DocumentIssue
+                        if (limit.HasValue && issues.Count >= limit.Value) break;
+                        serIdx++;
+                        var tx = ser.Elements().FirstOrDefault(e => e.LocalName == "tx");
+                        bool hasTitle = tx != null && (
+                            tx.Descendants().Any(e => e.LocalName == "f" && !string.IsNullOrWhiteSpace(e.InnerText))
+                            || tx.Descendants().Any(e => e.LocalName == "v" && !string.IsNullOrWhiteSpace(e.InnerText)));
+                        if (!hasTitle)
                         {
-                            Id = $"C{++issueNum}",
-                            Type = IssueType.Content,
-                            Subtype = Core.IssueSubtypes.ChartSeriesMissingTitle,
-                            Severity = IssueSeverity.Warning,
-                            Path = $"/{sheetName}/chart[{cpIdx}]/series[{serIdx}]",
-                            Message = "Chart series missing title (legend will render as '?')",
-                            Suggestion = "Bind the series title to a header cell or set an explicit series name."
-                        });
+                            issues.Add(new DocumentIssue
+                            {
+                                Id = $"C{++issueNum}",
+                                Type = IssueType.Content,
+                                Subtype = Core.IssueSubtypes.ChartSeriesMissingTitle,
+                                Severity = IssueSeverity.Warning,
+                                Path = $"/{sheetName}/chart[{cpIdx}]/series[{serIdx}]",
+                                Message = "Chart series missing title (legend will render as '?')",
+                                Suggestion = "Bind the series title to a header cell or set an explicit series name."
+                            });
+                        }
                     }
                 }
             }
