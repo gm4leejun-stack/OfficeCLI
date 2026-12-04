@@ -97,4 +97,22 @@ public class IssueSubtypesContractTests
         Assert.That(obj["bySeverity"]!["Warning"]!.GetValue<int>(), Is.EqualTo(1));
         Assert.That(obj["bySeverity"]!["Info"]!.GetValue<int>(), Is.EqualTo(1));
     }
+
+    [Test]
+    public void FormatIssues_Json_SerializesSeverityAsLowercaseStrings()
+    {
+        var issues = new List<DocumentIssue>
+        {
+            new() { Id = "E1", Type = IssueType.Structure, Severity = IssueSeverity.Error, Subtype = IssueSubtypes.BrokenPartRef, Path = "/slide[1]", Message = "Broken ref" },
+            new() { Id = "W1", Type = IssueType.Format, Severity = IssueSeverity.Warning, Subtype = IssueSubtypes.StaticMorphTransition, Path = "/slide[2]", Message = "Static morph" },
+            new() { Id = "I1", Type = IssueType.Format, Severity = IssueSeverity.Info, Subtype = IssueSubtypes.TextOnlySlide, Path = "/slides", Message = "Text-only slides" },
+        };
+
+        var json = OutputFormatter.FormatIssues(issues, OutputFormat.Json);
+        var parsed = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+        var arr = parsed["issues"]!.AsArray();
+        Assert.That(arr[0]!["severity"]!.GetValue<string>(), Is.EqualTo("error"));
+        Assert.That(arr[1]!["severity"]!.GetValue<string>(), Is.EqualTo("warning"));
+        Assert.That(arr[2]!["severity"]!.GetValue<string>(), Is.EqualTo("info"));
+    }
 }

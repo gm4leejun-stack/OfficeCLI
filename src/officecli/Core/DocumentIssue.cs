@@ -1,6 +1,7 @@
 // Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace OfficeCli.Core;
@@ -12,11 +13,56 @@ public enum IssueType
     Structure
 }
 
+[JsonConverter(typeof(IssueSeverityJsonConverter))]
 public enum IssueSeverity
 {
     Error,
     Warning,
     Info
+}
+
+/// <summary>
+/// AOT-safe converter that serializes <see cref="IssueSeverity"/> as lowercase
+/// strings (<c>"error"</c>, <c>"warning"</c>, <c>"info"</c>) for machine
+/// consumers (e.g. delivery gates) while accepting both strings and legacy
+/// integer values on read.
+/// </summary>
+public sealed class IssueSeverityJsonConverter : JsonConverter<IssueSeverity>
+{
+    public override IssueSeverity Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int num))
+            return num switch
+            {
+                0 => IssueSeverity.Error,
+                1 => IssueSeverity.Warning,
+                2 => IssueSeverity.Info,
+                _ => throw new JsonException($"Invalid IssueSeverity value: {num}")
+            };
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var s = reader.GetString()?.Trim().ToLowerInvariant();
+            return s switch
+            {
+                "error" => IssueSeverity.Error,
+                "warning" or "warn" => IssueSeverity.Warning,
+                "info" => IssueSeverity.Info,
+                _ => throw new JsonException($"Invalid IssueSeverity value: '{s}'")
+            };
+        }
+        throw new JsonException($"Unexpected token {reader.TokenType} for IssueSeverity");
+    }
+
+    public override void Write(Utf8JsonWriter writer, IssueSeverity value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value switch
+        {
+            IssueSeverity.Error => "error",
+            IssueSeverity.Warning => "warning",
+            IssueSeverity.Info => "info",
+            _ => value.ToString().ToLowerInvariant()
+        });
+    }
 }
 
 public class DocumentIssue
