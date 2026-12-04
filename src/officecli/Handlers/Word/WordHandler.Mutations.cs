@@ -1397,8 +1397,7 @@ public partial class WordHandler
         }
         else if (position?.Index is int index)
         {
-            var sameTypeSiblings = targetParent.ChildElements
-                .Where(e => e.LocalName == element.LocalName).ToList();
+            var sameTypeSiblings = GetAddressableSiblings(targetParent, element.LocalName);
             if (index >= 0 && index < sameTypeSiblings.Count)
                 sameTypeSiblings[index].InsertBeforeSelf(element);
             else
@@ -1442,9 +1441,28 @@ public partial class WordHandler
             return $"{effectiveParentPath}/{BuildParaPathSegment(movedWrap, pPos)}/oMathPara[1]";
         }
 
-        var siblings = targetParent.ChildElements.Where(e => e.LocalName == element.LocalName).ToList();
+        var siblings = GetAddressableSiblings(targetParent, element.LocalName);
         var newIdx = PathIndex.FromArrayIndex(siblings.IndexOf(element));
         return $"{effectiveParentPath}/{element.LocalName}[{newIdx}]";
+    }
+
+    /// <summary>
+    /// Enumerate addressable siblings matching <paramref name="localName"/> using the
+    /// exact same rules as <see cref="NavigateToElement"/> (skipping pure
+    /// <c>m:oMathPara</c> wrapper paragraphs and flattening <c>w:customXml</c> blocks
+    /// under <c>w:body</c>). Invalidates the body child-index cache first so callers
+    /// invoking this mid-mutation always see the live post-mutation DOM order.
+    /// </summary>
+    private List<OpenXmlElement> GetAddressableSiblings(OpenXmlElement parent, string localName)
+    {
+        if (parent is Body body && localName is "p" or "tbl")
+        {
+            InvalidateBodyParaCache();
+            return localName == "p"
+                ? GetBodyParagraphIndex(body)
+                : GetBodyTableIndex(body);
+        }
+        return parent.ChildElements.Where(e => e.LocalName == localName).ToList();
     }
 
     /// <summary>
@@ -1660,9 +1678,9 @@ public partial class WordHandler
         var lastSlash = path1.LastIndexOf('/');
         var parentPath = lastSlash > 0 ? path1[..lastSlash] : "/body";
 
-        var siblings1 = parent.ChildElements.Where(e => e.LocalName == elem1.LocalName).ToList();
+        var siblings1 = GetAddressableSiblings(parent, elem1.LocalName);
         var newIdx1 = PathIndex.FromArrayIndex(siblings1.IndexOf(elem1));
-        var siblings2 = parent.ChildElements.Where(e => e.LocalName == elem2.LocalName).ToList();
+        var siblings2 = GetAddressableSiblings(parent, elem2.LocalName);
         var newIdx2 = PathIndex.FromArrayIndex(siblings2.IndexOf(elem2));
         return ($"{parentPath}/{elem1.LocalName}[{newIdx1}]", $"{parentPath}/{elem2.LocalName}[{newIdx2}]");
     }
@@ -2025,7 +2043,7 @@ public partial class WordHandler
                     hit.Para.InsertBeforeSelf(clone);
 
                 SaveDoc();
-                var fSiblings = targetParent.ChildElements.Where(e => e.LocalName == clone.LocalName).ToList();
+                var fSiblings = GetAddressableSiblings(targetParent, clone.LocalName);
                 var fNewIdx = PathIndex.FromArrayIndex(fSiblings.IndexOf(clone));
                 return $"{targetParentPath}/{clone.LocalName}[{fNewIdx}]";
             }
@@ -2060,7 +2078,7 @@ public partial class WordHandler
 
         SaveDoc();
 
-        var siblings = targetParent.ChildElements.Where(e => e.LocalName == clone.LocalName).ToList();
+        var siblings = GetAddressableSiblings(targetParent, clone.LocalName);
         var newIdx = PathIndex.FromArrayIndex(siblings.IndexOf(clone));
         return $"{targetParentPath}/{clone.LocalName}[{newIdx}]";
     }
