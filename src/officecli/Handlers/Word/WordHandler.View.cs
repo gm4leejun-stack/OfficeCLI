@@ -1213,9 +1213,9 @@ public partial class WordHandler
 
     public List<DocumentIssue> ViewAsIssues(string? issueType = null, int? limit = null)
     {
-        var issues = new List<DocumentIssue>();
+        var collector = new Core.IssueCollector(issueType, limit);
         var body = _doc.MainDocumentPart?.Document?.Body;
-        if (body == null) return issues;
+        if (body == null) return collector.Issues;
 
         int issueNum = 0;
         int lineNum = -1;
@@ -1225,7 +1225,7 @@ public partial class WordHandler
         // as structure issues — Word silently picks "first match wins" for dupes
         // and falls back to Normal for dangling refs, both invisible to users.
         var stylesPart = _doc.MainDocumentPart?.StyleDefinitionsPart?.Styles;
-        if (stylesPart != null)
+        if (stylesPart != null && collector.ShouldScanBucket(IssueType.Structure))
         {
             var allStyles = stylesPart.Elements<Style>().ToList();
             var seenIds = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1249,7 +1249,8 @@ public partial class WordHandler
 
             foreach (var (id, count) in seenIds.Where(kv => kv.Value > 1))
             {
-                issues.Add(new DocumentIssue
+                if (collector.IsFull) break;
+                collector.TryAdd(new DocumentIssue
                 {
                     Id = $"S{++issueNum}",
                     Type = IssueType.Structure,
@@ -1261,7 +1262,8 @@ public partial class WordHandler
             }
             foreach (var (name, count) in seenNames.Where(kv => kv.Value > 1))
             {
-                issues.Add(new DocumentIssue
+                if (collector.IsFull) break;
+                collector.TryAdd(new DocumentIssue
                 {
                     Id = $"S{++issueNum}",
                     Type = IssueType.Structure,
@@ -1277,11 +1279,12 @@ public partial class WordHandler
                 StringComparer.Ordinal);
             foreach (var s in allStyles)
             {
+                if (collector.IsFull) break;
                 var id = s.StyleId?.Value ?? "";
                 void CheckRef(string? target, string kind)
                 {
-                    if (string.IsNullOrEmpty(target) || idSet.Contains(target)) return;
-                    issues.Add(new DocumentIssue
+                    if (string.IsNullOrEmpty(target) || idSet.Contains(target) || collector.IsFull) return;
+                    collector.TryAdd(new DocumentIssue
                     {
                         Id = $"S{++issueNum}",
                         Type = IssueType.Structure,
@@ -1305,6 +1308,7 @@ public partial class WordHandler
             var reportedCycle = new HashSet<string>(StringComparer.Ordinal);
             foreach (var startId in basedOnMap.Keys)
             {
+                if (collector.IsFull) break;
                 if (reportedCycle.Contains(startId)) continue;
                 var path = new List<string>();
                 var inPath = new HashSet<string>(StringComparer.Ordinal);
@@ -1319,7 +1323,7 @@ public partial class WordHandler
                         var cycleStart = path.IndexOf(parent);
                         var cycleNodes = path.Skip(cycleStart).ToList();
                         foreach (var n in cycleNodes) reportedCycle.Add(n);
-                        issues.Add(new DocumentIssue
+                        collector.TryAdd(new DocumentIssue
                         {
                             Id = $"S{++issueNum}",
                             Type = IssueType.Structure,
@@ -1335,18 +1339,26 @@ public partial class WordHandler
             }
         }
 
+        bool needParagraphLoop = collector.ShouldScanBucket(IssueType.Structure)
+            || collector.ShouldScanBucket(IssueType.Format)
+            || collector.ShouldScanBucket(IssueType.Content)
+            || collector.ShouldScan(Core.IssueSubtypes.PictureClippedByLineSpacing);
+
+        if (needParagraphLoop)
         foreach (var para in GetBodyElements(body).OfType<Paragraph>())
         {
+            if (collector.IsFull) break;
             lineNum++;
             var styleName = GetStyleName(para);
             var runs = GetAllRuns(para);
 
             // Empty paragraph
             // CONSISTENCY(empty-para-math): equation paragraphs aren't empty.
-            if (runs.Count == 0 && string.IsNullOrWhiteSpace(GetParagraphText(para))
+            if (collector.ShouldScanBucket(IssueType.Structure)
+                && runs.Count == 0 && string.IsNullOrWhiteSpace(GetParagraphText(para))
                 && FindMathElements(para).Count == 0)
             {
-                issues.Add(new DocumentIssue
+                collector.TryAdd(new DocumentIssue
                 {
                     Id = $"S{++issueNum}",
                     Type = IssueType.Structure,
@@ -1358,7 +1370,7 @@ public partial class WordHandler
 
             // Paragraph format checks
             var pProps = para.ParagraphProperties;
-            if (pProps != null && IsNormalStyle(styleName))
+            if (collector.ShouldScanBucket(IssueType.Format) && pProps != null && IsNormalStyle(styleName))
             {
                 var indent = pProps.Indentation;
                 // w:firstLineChars is the character-relative twin of w:firstLine
@@ -1379,15 +1391,19 @@ public partial class WordHandler
                                   || jcVal == JustificationValues.Distribute;
                     var isList = pProps.NumberingProperties != null;
 
-                    // Only flag if there's actual text and none of the skip conditions apply
+                    // Only flag if there's actual text and none of the skip conditions apply.
+                    // Two-character first-line indent is a CJK convention; keep it Warning
+                    // for CJK paragraphs and gentle Info for Latin/block-style paragraphs.
                     if (!hasHanging && !hasHangingChars && !isCentered && !isList
                         && runs.Any(r => !string.IsNullOrWhiteSpace(GetRunText(r))))
                     {
-                        issues.Add(new DocumentIssue
+                        var paraText = GetParagraphText(para);
+                        bool hasCjk = paraText.Any(c => c is >= '\u4E00' and <= '\u9FFF');
+                        collector.TryAdd(new DocumentIssue
                         {
                             Id = $"F{++issueNum}",
                             Type = IssueType.Format,
-                            Severity = IssueSeverity.Warning,
+                            Severity = hasCjk ? IssueSeverity.Warning : IssueSeverity.Info,
                             Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}",
                             Message = "Body paragraph missing first-line indent",
                             Suggestion = "Set first-line indent to 2 characters"
@@ -1398,109 +1414,113 @@ public partial class WordHandler
 
             // Inline picture taller than an exact line height: Word clips the
             // drawing to the line box, so a 7cm figure renders as a thin strip.
-            var exactLineTwips = ResolveExactLineHeightTwips(para);
-            if (exactLineTwips.HasValue)
+            if (collector.ShouldScan(Core.IssueSubtypes.PictureClippedByLineSpacing))
             {
-                foreach (var drawing in para.Descendants<Drawing>())
+                var exactLineTwips = ResolveExactLineHeightTwips(para);
+                if (exactLineTwips.HasValue)
                 {
-                    var inline = drawing.Inline;
-                    if (inline?.Extent?.Cy == null) continue; // anchored (floating) pictures are not clipped
-                    long picTwips = inline.Extent.Cy.Value / 635; // 1 twip = 635 EMU
-                    if (picTwips <= exactLineTwips.Value) continue;
-                    issues.Add(new DocumentIssue
+                    foreach (var drawing in para.Descendants<Drawing>())
                     {
-                        Id = $"F{++issueNum}",
-                        Type = IssueType.Format,
-                        Severity = IssueSeverity.Warning,
-                        Subtype = Core.IssueSubtypes.PictureClippedByLineSpacing,
-                        Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}",
-                        Message = $"Inline picture ({picTwips / 20.0:0.#}pt tall) is clipped by exact line spacing ({exactLineTwips.Value / 20.0:0.#}pt)",
-                        Suggestion = $"Set lineRule=auto on the paragraph, or raise lineSpacing to at least {Math.Ceiling(picTwips / 20.0)}pt"
-                    });
+                        if (collector.IsFull) break;
+                        var inline = drawing.Inline;
+                        if (inline?.Extent?.Cy == null) continue; // anchored (floating) pictures are not clipped
+                        long picTwips = inline.Extent.Cy.Value / 635; // 1 twip = 635 EMU
+                        if (picTwips <= exactLineTwips.Value) continue;
+                        collector.TryAdd(new DocumentIssue
+                        {
+                            Id = $"F{++issueNum}",
+                            Type = IssueType.Format,
+                            Severity = IssueSeverity.Warning,
+                            Subtype = Core.IssueSubtypes.PictureClippedByLineSpacing,
+                            Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}",
+                            Message = $"Inline picture ({picTwips / 20.0:0.#}pt tall) is clipped by exact line spacing ({exactLineTwips.Value / 20.0:0.#}pt)",
+                            Suggestion = $"Set lineRule=auto on the paragraph, or raise lineSpacing to at least {Math.Ceiling(picTwips / 20.0)}pt"
+                        });
+                    }
                 }
             }
 
-            int runIdx = 0;
-            foreach (var run in runs)
+            if (collector.ShouldScanBucket(IssueType.Content))
             {
-                var text = GetRunText(run);
-
-                // Double spaces
-                if (text.Contains("  "))
+                int runIdx = 0;
+                foreach (var run in runs)
                 {
-                    issues.Add(new DocumentIssue
-                    {
-                        Id = $"C{++issueNum}",
-                        Type = IssueType.Content,
-                        Severity = IssueSeverity.Warning,
-                        Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}/r[{runIdx + 1}]",
-                        Message = "Consecutive spaces",
-                        Context = text,
-                        Suggestion = "Merge into a single space"
-                    });
-                }
+                    if (collector.IsFull) break;
+                    var text = GetRunText(run);
 
-                // Duplicate punctuation
-                if (System.Text.RegularExpressions.Regex.IsMatch(text, @"[，。！？、；：]{2,}"))
-                {
-                    issues.Add(new DocumentIssue
+                    // Double spaces
+                    if (text.Contains("  "))
                     {
-                        Id = $"C{++issueNum}",
-                        Type = IssueType.Content,
-                        Severity = IssueSeverity.Warning,
-                        Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}/r[{runIdx + 1}]",
-                        Message = "Duplicate punctuation",
-                        Context = text
-                    });
-                }
+                        collector.TryAdd(new DocumentIssue
+                        {
+                            Id = $"C{++issueNum}",
+                            Type = IssueType.Content,
+                            Severity = IssueSeverity.Warning,
+                            Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}/r[{runIdx + 1}]",
+                            Message = "Consecutive spaces",
+                            Context = text,
+                            Suggestion = "Merge into a single space"
+                        });
+                    }
 
-                // Mixed Chinese/English punctuation
-                if (HasMixedPunctuation(text))
-                {
-                    issues.Add(new DocumentIssue
+                    // Duplicate punctuation
+                    if (System.Text.RegularExpressions.Regex.IsMatch(text, @"[，。！？、；：]{2,}"))
                     {
-                        Id = $"C{++issueNum}",
-                        Type = IssueType.Content,
-                        Severity = IssueSeverity.Info,
-                        Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}/r[{runIdx + 1}]",
-                        Message = "Mixed CJK/Latin punctuation",
-                        Context = text
-                    });
-                }
+                        collector.TryAdd(new DocumentIssue
+                        {
+                            Id = $"C{++issueNum}",
+                            Type = IssueType.Content,
+                            Severity = IssueSeverity.Warning,
+                            Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}/r[{runIdx + 1}]",
+                            Message = "Duplicate punctuation",
+                            Context = text
+                        });
+                    }
 
-                runIdx++;
+                    // Mixed Chinese/English punctuation
+                    if (HasMixedPunctuation(text))
+                    {
+                        collector.TryAdd(new DocumentIssue
+                        {
+                            Id = $"C{++issueNum}",
+                            Type = IssueType.Content,
+                            Severity = IssueSeverity.Info,
+                            Path = $"/body/{BuildParaPathSegment(para, lineNum + 1)}/r[{runIdx + 1}]",
+                            Message = "Mixed CJK/Latin punctuation",
+                            Context = text
+                        });
+                    }
+
+                    runIdx++;
+                }
             }
 
-            if (limit.HasValue && issues.Count >= limit.Value) break;
+            if (collector.IsFull) break;
         }
 
         // Dynamic fields written but not rendered — same observability pattern
-        // as xlsx's formula_not_evaluated. Word renders PAGE/REF/SEQ/TOC/...
-        // into a `<fldChar separate>` … result-runs … `<fldChar end>` cache
-        // when it opens the document. A fresh authoring round with no Word
-        // pass leaves the cache empty, and `view text` silently drops the
-        // field — agents can't tell "this { PAGE } is blank because Word
-        // hasn't seen it yet" from "the paragraph is genuinely empty".
+        // as xlsx's formula_not_evaluated.
+        bool needFieldScan = collector.ShouldScan(Core.IssueSubtypes.FieldNotEvaluated)
+            || collector.ShouldScan(Core.IssueSubtypes.FieldCacheStale);
+
+        if (needFieldScan)
         foreach (var field in FindFields())
         {
-            if (limit.HasValue && issues.Count >= limit.Value) break;
+            if (collector.IsFull) break;
             var instr = field.InstrCode.Text?.Trim() ?? "";
             if (!IsDynamicFieldInstruction(instr)) continue;
             var resultText = string.Join("", field.ResultRuns.SelectMany(r => r.Elements<Text>()).Select(t => t.Text));
             var isDirty = field.BeginRun.GetFirstChild<FieldChar>()?.Dirty?.Value == true;
             var hasResult = field.SeparateRun != null && resultText.Length > 0;
             if (!isDirty && hasResult) continue;
-            // Mirror xlsx formula_cache_stale vs formula_not_evaluated split.
-            // Word's dirty bit means "Word will re-render on open" — when the
-            // result run is still populated, the cache exists but Word itself
-            // is flagging it as stale. That's the field-side analogue of
-            // cached <v> disagreeing with computed value.
             var isStale = isDirty && hasResult;
-            issues.Add(new DocumentIssue
+            var subtype = isStale ? Core.IssueSubtypes.FieldCacheStale : Core.IssueSubtypes.FieldNotEvaluated;
+            if (!collector.ShouldScan(subtype)) continue;
+            collector.TryAdd(new DocumentIssue
             {
                 Id = $"U{++issueNum}",
                 Type = IssueType.Content,
-                Subtype = isStale ? Core.IssueSubtypes.FieldCacheStale : Core.IssueSubtypes.FieldNotEvaluated,
+                Subtype = subtype,
                 Severity = IssueSeverity.Warning,
                 Path = "/body",
                 Message = isStale
@@ -1511,69 +1531,52 @@ public partial class WordHandler
             });
         }
 
-        // <w:fldSimple instr="..."> form — same observability gap. Some
-        // authoring tools (and our own AddDefault path) emit fldSimple
-        // instead of the complex fldChar triad. Scan header / footer /
-        // footnote / endnote parts (mirrors FindFields), and check the
-        // w:dirty attribute for the same semantics as complex-field dirty
-        // (cached but Word will re-render).
-        var simpleContainers = new List<OpenXmlElement>();
-        if (body != null) simpleContainers.Add(body);
-        foreach (var hp in _doc.MainDocumentPart?.HeaderParts ?? Enumerable.Empty<DocumentFormat.OpenXml.Packaging.HeaderPart>())
-            if (hp.Header != null) simpleContainers.Add(hp.Header);
-        foreach (var fp in _doc.MainDocumentPart?.FooterParts ?? Enumerable.Empty<DocumentFormat.OpenXml.Packaging.FooterPart>())
-            if (fp.Footer != null) simpleContainers.Add(fp.Footer);
-        if (_doc.MainDocumentPart?.FootnotesPart?.Footnotes is { } footnotes)
-            simpleContainers.Add(footnotes);
-        if (_doc.MainDocumentPart?.EndnotesPart?.Endnotes is { } endnotes)
-            simpleContainers.Add(endnotes);
-        foreach (var container in simpleContainers)
+        // <w:fldSimple instr="..."> form — same observability gap.
+        if (needFieldScan && !collector.IsFull)
         {
-            foreach (var fld in container.Descendants<SimpleField>())
+            var simpleContainers = new List<OpenXmlElement>();
+            if (body != null) simpleContainers.Add(body);
+            foreach (var hp in _doc.MainDocumentPart?.HeaderParts ?? Enumerable.Empty<DocumentFormat.OpenXml.Packaging.HeaderPart>())
+                if (hp.Header != null) simpleContainers.Add(hp.Header);
+            foreach (var fp in _doc.MainDocumentPart?.FooterParts ?? Enumerable.Empty<DocumentFormat.OpenXml.Packaging.FooterPart>())
+                if (fp.Footer != null) simpleContainers.Add(fp.Footer);
+            if (_doc.MainDocumentPart?.FootnotesPart?.Footnotes is { } footnotes)
+                simpleContainers.Add(footnotes);
+            if (_doc.MainDocumentPart?.EndnotesPart?.Endnotes is { } endnotes)
+                simpleContainers.Add(endnotes);
+            foreach (var container in simpleContainers)
             {
-                if (limit.HasValue && issues.Count >= limit.Value) break;
-                var instr = fld.Instruction?.Value?.Trim() ?? "";
-                if (!IsDynamicFieldInstruction(instr)) continue;
-                var resultText = string.Join("", fld.Descendants<Text>().Select(t => t.Text));
-                var isDirty = fld.Dirty?.Value == true;
-                var hasResult = resultText.Length > 0;
-                if (!isDirty && hasResult) continue;
-                var isStale = isDirty && hasResult;
-                issues.Add(new DocumentIssue
+                foreach (var fld in container.Descendants<SimpleField>())
                 {
-                    Id = $"U{++issueNum}",
-                    Type = IssueType.Content,
-                    Subtype = isStale ? Core.IssueSubtypes.FieldCacheStale : Core.IssueSubtypes.FieldNotEvaluated,
-                    Severity = IssueSeverity.Warning,
-                    Path = "/body",
-                    Message = isStale
-                        ? "Field marked dirty with cached result (Word will re-render on open; cached value may differ from re-evaluation)"
-                        : "Field written but not evaluated (no cached result, Word has not rendered it)",
-                    Context = "{ " + instr + " }",
-                    Suggestion = "Open the document in Word once (or run a TOC update) so the result run is populated."
-                });
+                    if (collector.IsFull) break;
+                    var instr = fld.Instruction?.Value?.Trim() ?? "";
+                    if (!IsDynamicFieldInstruction(instr)) continue;
+                    var resultText = string.Join("", fld.Descendants<Text>().Select(t => t.Text));
+                    var isDirty = fld.Dirty?.Value == true;
+                    var hasResult = resultText.Length > 0;
+                    if (!isDirty && hasResult) continue;
+                    var isStale = isDirty && hasResult;
+                    var subtype = isStale ? Core.IssueSubtypes.FieldCacheStale : Core.IssueSubtypes.FieldNotEvaluated;
+                    if (!collector.ShouldScan(subtype)) continue;
+                    collector.TryAdd(new DocumentIssue
+                    {
+                        Id = $"U{++issueNum}",
+                        Type = IssueType.Content,
+                        Subtype = subtype,
+                        Severity = IssueSeverity.Warning,
+                        Path = "/body",
+                        Message = isStale
+                            ? "Field marked dirty with cached result (Word will re-render on open; cached value may differ from re-evaluation)"
+                            : "Field written but not evaluated (no cached result, Word has not rendered it)",
+                        Context = "{ " + instr + " }",
+                        Suggestion = "Open the document in Word once (or run a TOC update) so the result run is populated."
+                    });
+                }
+                if (collector.IsFull) break;
             }
-            if (limit.HasValue && issues.Count >= limit.Value) break;
         }
 
-        // Filter by type. Accepts both broad bucket (format/content/structure)
-        // AND specific subtype identifiers (field_not_evaluated, …).
-        if (issueType != null)
-        {
-            var type = issueType.ToLowerInvariant() switch
-            {
-                "format" or "f" => IssueType.Format,
-                "content" or "c" => IssueType.Content,
-                "structure" or "s" => IssueType.Structure,
-                _ => (IssueType?)null
-            };
-            if (type.HasValue)
-                issues = issues.Where(i => i.Type == type.Value).ToList();
-            else
-                issues = issues.Where(i => string.Equals(i.Subtype, issueType, StringComparison.OrdinalIgnoreCase)).ToList();
-        }
-
-        return limit.HasValue ? issues.Take(limit.Value).ToList() : issues;
+        return collector.Issues;
     }
 
     public string ViewAsForms()
