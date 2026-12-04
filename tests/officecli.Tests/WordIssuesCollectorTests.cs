@@ -83,4 +83,51 @@ public class WordIssuesCollectorTests
             try { Directory.Delete(tmpDir, true); } catch { }
         }
     }
+
+    [Test]
+    public void WordHtmlRefresh_RecalculatesSeqFieldsInBodyOrder()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"officecli-word-seq-refresh-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var path = Path.Combine(tmpDir, "seq.docx");
+            using (var doc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document))
+            {
+                var mainPart = doc.AddMainDocumentPart();
+                static Paragraph MakeSeqCaption(string label) =>
+                    new(
+                        new Run(new Text($"{label} ") { Space = SpaceProcessingModeValues.Preserve }),
+                        new Run(new FieldChar { FieldCharType = FieldCharValues.Begin, Dirty = true }),
+                        new Run(new FieldCode($" SEQ {label} \\* ARABIC ") { Space = SpaceProcessingModeValues.Preserve }),
+                        new Run(new FieldChar { FieldCharType = FieldCharValues.Separate }),
+                        new Run(new Text("")), // unevaluated
+                        new Run(new FieldChar { FieldCharType = FieldCharValues.End })
+                    );
+
+                var body = new Body(
+                    MakeSeqCaption("Figure"),
+                    MakeSeqCaption("Figure"),
+                    MakeSeqCaption("Table")
+                );
+                mainPart.Document = new Document(body);
+                mainPart.Document.Save();
+            }
+
+            var ok = WordHtmlRefresh.RefreshViaHtml(path);
+            Assert.That(ok, Is.True);
+
+            using (var verify = new WordHandler(path, editable: false))
+            {
+                Assert.That(verify.Get("/body/p[1]").Text, Does.Contain("Figure 1"));
+                Assert.That(verify.Get("/body/p[2]").Text, Does.Contain("Figure 2"));
+                Assert.That(verify.Get("/body/p[3]").Text, Does.Contain("Table 1"));
+                Assert.That(verify.ViewAsIssues(IssueSubtypes.FieldNotEvaluated), Is.Empty);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
 }

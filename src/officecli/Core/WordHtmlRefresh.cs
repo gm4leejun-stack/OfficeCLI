@@ -27,9 +27,32 @@ internal static class WordHtmlRefresh
         var original = TryReadAllBytes(docx);
         try
         {
+            // Step 1: Pure-OpenXML SEQ field recalculation (Figure / Table / Equation
+            // numbering). Runs BEFORE TOC regeneration and HTML rendering so captions
+            // and TOC entries see fresh sequential numbers — and needs no browser.
+            int seqPatched = 0;
+            using (var wh = new Handlers.WordHandler(docx, editable: true))
+            {
+                seqPatched = wh.RecalcSeqFields();
+                if (seqPatched > 0) wh.Save();
+            }
+
+            bool hasTocOrPageRef = false;
             string htmlSnapshot;
             using (var doc = WordprocessingDocument.Open(docx, isEditable: true))
             {
+                var body = doc.MainDocumentPart?.Document?.Body;
+                if (body != null)
+                {
+                    hasTocOrPageRef = body.Descendants<DocumentFormat.OpenXml.Wordprocessing.FieldCode>()
+                        .Any(fc =>
+                        {
+                            var t = fc.Text?.TrimStart() ?? "";
+                            return t.StartsWith("TOC", StringComparison.OrdinalIgnoreCase)
+                                || t.StartsWith("PAGEREF", StringComparison.OrdinalIgnoreCase)
+                                || t.StartsWith("PAGE", StringComparison.OrdinalIgnoreCase);
+                        });
+                }
                 WordTocBuilder.RegenerateAllTocs(doc);
                 doc.MainDocumentPart!.Document!.Save();
             }
@@ -55,6 +78,10 @@ internal static class WordHtmlRefresh
 
             if (pagination == null)
             {
+                // If no pagination-dependent fields (TOC/PAGE/PAGEREF) exist and SEQ
+                // fields were successfully recalculated, keep the pure-OpenXML SEQ update.
+                if (seqPatched > 0 && !hasTocOrPageRef)
+                    return true;
                 RestoreOriginal(docx, original);
                 return false;
             }

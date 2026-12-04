@@ -96,13 +96,16 @@ public partial class WordHandler
                     if (i + 1 < toks.Count && !toks[i + 1].StartsWith('\\'))
                     {
                         var fmt = toks[++i];
+                        if (fmt.Equals("MERGEFORMAT", StringComparison.OrdinalIgnoreCase)
+                            || fmt.Equals("CHARFORMAT", StringComparison.OrdinalIgnoreCase))
+                            break; // formatting preservation switches do not change SEQ value
                         p.Format = fmt switch
                         {
                             "ROMAN" => "ROMAN",
                             "roman" => "roman",
                             "ALPHABETIC" => "ALPHABETIC",
                             "alphabetic" => "alphabetic",
-                            "Arabic" or "arabic" => "arabic",
+                            _ when fmt.Equals("arabic", StringComparison.OrdinalIgnoreCase) => "arabic",
                             _ => "defer", // CardText / Ordinal / Hex / … not rendered yet
                         };
                         if (p.Format == "defer") p.Defer = true;
