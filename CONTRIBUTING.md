@@ -2,7 +2,7 @@
 
 > 中文版 / Chinese version: [CONTRIBUTING.zh.md](./CONTRIBUTING.zh.md)
 
-> You must follow the two rules below. Code style, dependencies, tests, and
+> You must follow the three rules below. Code style, dependencies, tests, and
 > docs are handled by the maintainer in post-merge cleanup — do not worry
 > about them.
 
@@ -98,6 +98,40 @@ officecli query test.docx picture
 > officecli add demo.docx /body --type paragraph --prop "style=Heading1" --prop "text=Chapter One"
 > officecli watch demo.docx
 > ```
+
+## Rule 3: Respect the architecture boundary (especially for `view issues`)
+
+OfficeCLI is the **document-domain tool and inspection layer**, not an
+agent-orchestration framework and not a business-rule engine:
+
+- **What OfficeCLI owns:** deterministic Office-domain manipulation,
+  rendering, and inspection (`view issues`, `validate`, `view screenshot`)
+  that pinpoint concrete document locations (slide, sheet, cell, paragraph).
+- **What OfficeCLI does NOT own:** generic agent verification/retry loops
+  or submission gating (those belong in the calling framework), or
+  prompt-/company-specific business assertions.
+
+### What belongs in `view issues`?
+
+One-sentence rule: **only checks for objective defects that affect all
+Office users belong in `OfficeCLI` by default — never hardcode
+single-scenario business rules or personal aesthetic preferences.**
+
+| Category | Examples | Policy |
+| --- | --- | --- |
+| **Objective rendering / functional / structural defects** | Excel `<oneCellAnchor>` preview mispositioning; chart overlapping data or another chart; PPTX `transition=morph` declared with no effective morph match; unreadable dark-on-dark explicit contrast; distorted picture aspect ratio; PowerPoint-refused preset adjust lists | **✅ Include** — universal, objective, near-zero false positives; benefits every user |
+| **Layout / aesthetic heuristics** | Text-only / sparse slides (minimalist title or quote slides are often intentional) | **⚠️ Be restrained** — emit only as gentle `Info` / `Warning` hints with conservative thresholds (e.g. deck-wide ratio rather than single-slide hard errors), or register as an opt-in subtype in `IssueSubtypes.OptInSubtypes`. Note that `IssuesSummary` aggregates all default-scanned issues regardless of severity, so avoid turning subjective preferences into default blockers |
+| **Task-specific business rules** | Domain-specific financial adjustments, required product/metric mentions, or company-specific template rules | **❌ Never include** — keep in benchmark scripts, caller-side validators, or model reasoning |
+
+### PR self-check for new inspection rules
+
+1. **Universal & objective:** Does this catch a real defect with near-zero
+   false positives across ordinary user documents?
+2. **No scenario lock-in:** Is it free of single-benchmark or single-company
+   business logic?
+3. **Gentle on aesthetics:** If it touches layout/style rather than broken
+   functionality, is it non-blocking (conservative threshold, `Info`/`Warning`
+   or opt-in) and safe on minimalist covers/quote slides?
 
 ## If you don't follow these rules
 
