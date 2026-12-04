@@ -21,6 +21,9 @@ public static class IssueSubtypes
     public const string SlideFieldNotEvaluated = "slide_field_not_evaluated";
     public const string ChartSeriesRefMissingSheet = "chart_series_ref_missing_sheet";
     public const string ChartCacheStale = "chart_cache_stale";
+    public const string ChartOverlapsData = "chart_overlaps_data";
+    public const string ChartOverlapsChart = "chart_overlaps_chart";
+    public const string ChartSeriesMissingTitle = "chart_series_missing_title";
     public const string DefinedNameBroken = "definedname_broken";
     public const string DefinedNameTargetMissing = "definedname_target_missing";
     public const string BrokenPartRef = "broken_part_ref";
@@ -96,7 +99,7 @@ public static class IssueSubtypes
         FormulaNotEvaluated, FormulaCacheStale, FormulaRefMissingSheet, FormulaEvalError,
         FieldNotEvaluated, FieldCacheStale, PictureClippedByLineSpacing,
         SlideFieldNotEvaluated, NotesUnresolvedRid, LowContrast, PictureAspectDistorted, PresetAdjustRefused,
-        ChartSeriesRefMissingSheet, ChartCacheStale,
+        ChartSeriesRefMissingSheet, ChartCacheStale, ChartOverlapsData, ChartOverlapsChart, ChartSeriesMissingTitle,
         DefinedNameBroken, DefinedNameTargetMissing,
         BrokenPartRef, NumericOverflow, GeneralPrecisionLoss,
     };

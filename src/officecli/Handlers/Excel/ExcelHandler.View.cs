@@ -8,6 +8,7 @@ using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
 using OfficeCli.Core;
 using C = DocumentFormat.OpenXml.Drawing.Charts;
+using Xdr = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 namespace OfficeCli.Handlers;
 
@@ -971,6 +972,12 @@ public partial class ExcelHandler
             }
         }
 
+        // Chart layout overlap & missing series title checks (xlsx-only, universal OOXML invariants).
+        if (!limit.HasValue || issues.Count < limit.Value)
+        {
+            CheckChartLayoutAndSeriesIssues(ref issueNum, issues, limit);
+        }
+
         // Subtype / type filter (mirrors WordHandler.ViewAsIssues). xlsx
         // previously did inline gating on issueType inside the formula loop
         // but didn't filter the final list, so
@@ -1024,6 +1031,168 @@ public partial class ExcelHandler
                 if (cp.ChartSpace is null) continue;
                 foreach (var nr in cp.ChartSpace.Descendants<C.NumberReference>())
                     yield return ($"/{sheetName}/chart[{idx}]", nr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Universal OOXML checks for Excel charts:
+    /// 1. Chart TwoCellAnchor overlaps non-empty data cells on the same sheet.
+    /// 2. Two charts' TwoCellAnchor bounding rectangles overlap on the same sheet.
+    /// 3. A chart series (&lt;c:ser&gt;) lacks a &lt;c:tx&gt; title (renders as '?' in legends).
+    /// </summary>
+    private void CheckChartLayoutAndSeriesIssues(ref int issueNum, List<DocumentIssue> issues, int? limit)
+    {
+        foreach (var (sheetName, wsPart) in CachedWorksheets())
+        {
+            if (limit.HasValue && issues.Count >= limit.Value) return;
+            if (wsPart.DrawingsPart is not { } dp) continue;
+
+            // Collect 0-based (col, row) coordinates of non-empty cells on this sheet.
+            var populatedCells = new List<(int Col, int Row, string Ref)>();
+            var sheetData = GetSheet(wsPart).GetFirstChild<SheetData>();
+            if (sheetData != null)
+            {
+                foreach (var row in sheetData.Elements<Row>())
+                {
+                    foreach (var cell in row.Elements<Cell>())
+                    {
+                        var text = cell.CellValue?.Text ?? cell.InlineString?.InnerText;
+                        if (string.IsNullOrWhiteSpace(text) && cell.CellFormula == null) continue;
+                        var cellRef = cell.CellReference?.Value;
+                        if (string.IsNullOrEmpty(cellRef)) continue;
+                        var (colStr, rowNum) = ParseCellReference(cellRef.ToUpperInvariant());
+                        int col0 = ColumnNameToIndex(colStr) - 1;
+                        int row0 = rowNum - 1;
+                        if (col0 >= 0 && row0 >= 0)
+                            populatedCells.Add((col0, row0, cellRef));
+                    }
+                }
+            }
+
+            // Collect anchored chart bounding boxes (0-based inclusive cell coords).
+            var chartBoxes = new List<(int Index, int C1, int R1, int C2, int R2)>();
+            if (dp.WorksheetDrawing != null)
+            {
+                int chartIdx = 0;
+                foreach (var anchor in dp.WorksheetDrawing.ChildElements)
+                {
+                    if (!anchor.Descendants<C.ChartReference>().Any()) continue;
+                    int c1, r1, c2, r2;
+                    if (anchor is Xdr.TwoCellAnchor two)
+                    {
+                        var from = two.FromMarker;
+                        var to = two.ToMarker;
+                        if (from == null || to == null) continue;
+                        if (!int.TryParse(from.ColumnId?.Text, out c1)) continue;
+                        if (!int.TryParse(from.RowId?.Text, out r1)) continue;
+                        if (!int.TryParse(to.ColumnId?.Text, out int c2Raw)) continue;
+                        if (!int.TryParse(to.RowId?.Text, out int r2Raw)) continue;
+                        long.TryParse(to.ColumnOffset?.Text, out long c2Off);
+                        long.TryParse(to.RowOffset?.Text, out long r2Off);
+                        c2 = c2Off > 0 ? c2Raw : Math.Max(c1, c2Raw - 1);
+                        r2 = r2Off > 0 ? r2Raw : Math.Max(r1, r2Raw - 1);
+                    }
+                    else if (anchor is Xdr.OneCellAnchor one)
+                    {
+                        var from = one.FromMarker;
+                        var ext = one.Extent;
+                        if (from == null || ext?.Cx == null || ext?.Cy == null) continue;
+                        if (!int.TryParse(from.ColumnId?.Text, out c1)) continue;
+                        if (!int.TryParse(from.RowId?.Text, out r1)) continue;
+                        // Approximate default Excel cell dimensions (64px ≈ 609600 EMU col, 20px ≈ 190500 EMU row).
+                        int colSpan = Math.Max(1, (int)Math.Ceiling(ext.Cx.Value / 609600.0));
+                        int rowSpan = Math.Max(1, (int)Math.Ceiling(ext.Cy.Value / 190500.0));
+                        c2 = c1 + colSpan - 1;
+                        r2 = r1 + rowSpan - 1;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    chartIdx++;
+                    chartBoxes.Add((chartIdx, c1, r1, c2, r2));
+
+                    if (populatedCells.Count > 0 && (!limit.HasValue || issues.Count < limit.Value))
+                    {
+                        var overlapped = populatedCells
+                            .Where(p => p.Col >= c1 && p.Col <= c2 && p.Row >= r1 && p.Row <= r2)
+                            .ToList();
+                        if (overlapped.Count > 0)
+                        {
+                            var firstRef = overlapped[0].Ref;
+                            var lastRef = overlapped[^1].Ref;
+                            var rangeDesc = firstRef == lastRef ? firstRef : $"{firstRef}:{lastRef}";
+                            issues.Add(new DocumentIssue
+                            {
+                                Id = $"F{++issueNum}",
+                                Type = IssueType.Format,
+                                Subtype = Core.IssueSubtypes.ChartOverlapsData,
+                                Severity = IssueSeverity.Warning,
+                                Path = $"/{sheetName}/chart[{chartIdx}]",
+                                Message = $"Chart overlaps {overlapped.Count} populated data cell(s) ({rangeDesc})",
+                                Suggestion = "Move the chart anchor outside the data table range."
+                            });
+                        }
+                    }
+                }
+
+                // Pairwise chart overlap check on the same worksheet.
+                for (int i = 0; i < chartBoxes.Count; i++)
+                {
+                    for (int j = i + 1; j < chartBoxes.Count; j++)
+                    {
+                        if (limit.HasValue && issues.Count >= limit.Value) break;
+                        var a = chartBoxes[i];
+                        var b = chartBoxes[j];
+                        bool intersects = a.C1 <= b.C2 && b.C1 <= a.C2 && a.R1 <= b.R2 && b.R1 <= a.R2;
+                        if (intersects)
+                        {
+                            issues.Add(new DocumentIssue
+                            {
+                                Id = $"F{++issueNum}",
+                                Type = IssueType.Format,
+                                Subtype = Core.IssueSubtypes.ChartOverlapsChart,
+                                Severity = IssueSeverity.Warning,
+                                Path = $"/{sheetName}/chart[{b.Index}]",
+                                Message = $"Chart overlaps /{sheetName}/chart[{a.Index}]",
+                                Suggestion = "Place each chart in a non-overlapping anchor range."
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Missing series title check (<c:ser> without non-empty <c:tx>).
+            int cpIdx = 0;
+            foreach (var cp in dp.ChartParts)
+            {
+                cpIdx++;
+                if (cp.ChartSpace == null) continue;
+                int serIdx = 0;
+                foreach (var ser in cp.ChartSpace.Descendants().Where(e => e.LocalName == "ser"))
+                {
+                    if (limit.HasValue && issues.Count >= limit.Value) break;
+                    serIdx++;
+                    var tx = ser.Elements().FirstOrDefault(e => e.LocalName == "tx");
+                    bool hasTitle = tx != null && (
+                        tx.Descendants().Any(e => e.LocalName == "f" && !string.IsNullOrWhiteSpace(e.InnerText))
+                        || tx.Descendants().Any(e => e.LocalName == "v" && !string.IsNullOrWhiteSpace(e.InnerText)));
+                    if (!hasTitle)
+                    {
+                        issues.Add(new DocumentIssue
+                        {
+                            Id = $"C{++issueNum}",
+                            Type = IssueType.Content,
+                            Subtype = Core.IssueSubtypes.ChartSeriesMissingTitle,
+                            Severity = IssueSeverity.Warning,
+                            Path = $"/{sheetName}/chart[{cpIdx}]/series[{serIdx}]",
+                            Message = "Chart series missing title (legend will render as '?')",
+                            Suggestion = "Bind the series title to a header cell or set an explicit series name."
+                        });
+                    }
+                }
             }
         }
     }

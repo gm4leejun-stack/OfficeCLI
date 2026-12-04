@@ -180,6 +180,96 @@ public class IssuesSummaryTests
         }
     }
 
+    [Test]
+    public void ExcelViewAsIssues_DetectsChartDataOverlap_ChartOverlap_AndMissingSeriesTitle()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"officecli-xlsx-chart-issues-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var xlsxPath = Path.Combine(tmpDir, "charts.xlsx");
+            using (var doc = DocumentFormat.OpenXml.Packaging.SpreadsheetDocument.Create(
+                xlsxPath, DocumentFormat.OpenXml.SpreadsheetDocumentType.Workbook))
+            {
+                var wbPart = doc.AddWorkbookPart();
+                wbPart.Workbook = new DocumentFormat.OpenXml.Spreadsheet.Workbook();
+                var wsPart = wbPart.AddNewPart<DocumentFormat.OpenXml.Packaging.WorksheetPart>();
+                var sheetData = new DocumentFormat.OpenXml.Spreadsheet.SheetData();
+                var row1 = new DocumentFormat.OpenXml.Spreadsheet.Row { RowIndex = 1 };
+                row1.Append(
+                    new DocumentFormat.OpenXml.Spreadsheet.Cell { CellReference = "A1", DataType = DocumentFormat.OpenXml.Spreadsheet.CellValues.InlineString, InlineString = new DocumentFormat.OpenXml.Spreadsheet.InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("Cat")) },
+                    new DocumentFormat.OpenXml.Spreadsheet.Cell { CellReference = "B1", DataType = DocumentFormat.OpenXml.Spreadsheet.CellValues.InlineString, InlineString = new DocumentFormat.OpenXml.Spreadsheet.InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("Val")) }
+                );
+                var row2 = new DocumentFormat.OpenXml.Spreadsheet.Row { RowIndex = 2 };
+                row2.Append(
+                    new DocumentFormat.OpenXml.Spreadsheet.Cell { CellReference = "A2", DataType = DocumentFormat.OpenXml.Spreadsheet.CellValues.InlineString, InlineString = new DocumentFormat.OpenXml.Spreadsheet.InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("X")) },
+                    new DocumentFormat.OpenXml.Spreadsheet.Cell { CellReference = "B2", CellValue = new DocumentFormat.OpenXml.Spreadsheet.CellValue("42") }
+                );
+                sheetData.Append(row1, row2);
+                wsPart.Worksheet = new DocumentFormat.OpenXml.Spreadsheet.Worksheet(sheetData);
+
+                var drawingsPart = wsPart.AddNewPart<DocumentFormat.OpenXml.Packaging.DrawingsPart>();
+                var drawing = new DocumentFormat.OpenXml.Drawing.Spreadsheet.WorksheetDrawing();
+
+                for (int i = 0; i < 2; i++)
+                {
+                    var chartPart = drawingsPart.AddNewPart<DocumentFormat.OpenXml.Packaging.ChartPart>();
+                    var ser = new DocumentFormat.OpenXml.Drawing.Charts.BarChartSeries(
+                        new DocumentFormat.OpenXml.Drawing.Charts.Index { Val = 0U },
+                        new DocumentFormat.OpenXml.Drawing.Charts.Order { Val = 0U }
+                    );
+                    chartPart.ChartSpace = new DocumentFormat.OpenXml.Drawing.Charts.ChartSpace(
+                        new DocumentFormat.OpenXml.Drawing.Charts.Chart(
+                            new DocumentFormat.OpenXml.Drawing.Charts.PlotArea(
+                                new DocumentFormat.OpenXml.Drawing.Charts.BarChart(ser)
+                            )
+                        )
+                    );
+                    var rId = drawingsPart.GetIdOfPart(chartPart);
+                    var anchor = new DocumentFormat.OpenXml.Drawing.Spreadsheet.TwoCellAnchor(
+                        new DocumentFormat.OpenXml.Drawing.Spreadsheet.FromMarker(
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.ColumnId("0"),
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.ColumnOffset("0"),
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.RowId("0"),
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.RowOffset("0")
+                        ),
+                        new DocumentFormat.OpenXml.Drawing.Spreadsheet.ToMarker(
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.ColumnId("4"),
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.ColumnOffset("0"),
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.RowId("8"),
+                            new DocumentFormat.OpenXml.Drawing.Spreadsheet.RowOffset("0")
+                        ),
+                        new DocumentFormat.OpenXml.Drawing.Spreadsheet.GraphicFrame(
+                            new DocumentFormat.OpenXml.Drawing.Graphic(
+                                new DocumentFormat.OpenXml.Drawing.GraphicData(
+                                    new DocumentFormat.OpenXml.Drawing.Charts.ChartReference { Id = rId }
+                                ) { Uri = "http://schemas.openxmlformats.org/drawingml/2006/chart" }
+                            )
+                        ),
+                        new DocumentFormat.OpenXml.Drawing.Spreadsheet.ClientData()
+                    );
+                    drawing.Append(anchor);
+                }
+
+                drawingsPart.WorksheetDrawing = drawing;
+                wsPart.Worksheet.Append(new DocumentFormat.OpenXml.Spreadsheet.Drawing { Id = wsPart.GetIdOfPart(drawingsPart) });
+                var sheets = wbPart.Workbook.AppendChild(new DocumentFormat.OpenXml.Spreadsheet.Sheets());
+                sheets.Append(new DocumentFormat.OpenXml.Spreadsheet.Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = 1U, Name = "Sheet1" });
+                wbPart.Workbook.Save();
+            }
+
+            using var handler = new OfficeCli.Handlers.ExcelHandler(xlsxPath, editable: false);
+            var issues = handler.ViewAsIssues();
+            Assert.That(issues.Any(i => i.Subtype == IssueSubtypes.ChartOverlapsData), Is.True);
+            Assert.That(issues.Any(i => i.Subtype == IssueSubtypes.ChartOverlapsChart), Is.True);
+            Assert.That(issues.Any(i => i.Subtype == IssueSubtypes.ChartSeriesMissingTitle), Is.True);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
     private static string? FindOfficeCliBinary()
     {
         var exeName = OperatingSystem.IsWindows() ? "officecli.exe" : "officecli";
