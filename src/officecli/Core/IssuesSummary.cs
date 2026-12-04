@@ -162,8 +162,8 @@ internal static class IssuesSummary
 
         return map.Values
             .Select(v => new IssueGroup(v.Label, v.Subtype, v.Count, v.MinSeverityRank, v.FirstIndex))
-            .OrderByDescending(g => g.Count)
-            .ThenBy(g => g.MinSeverityRank)
+            .OrderBy(g => g.MinSeverityRank)
+            .ThenByDescending(g => g.Count)
             .ThenBy(g => g.FirstIndex)
             .ToList();
     }

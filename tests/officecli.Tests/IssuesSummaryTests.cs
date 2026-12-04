@@ -36,9 +36,7 @@ public class IssuesSummaryTests
     {
         var line = IssuesSummary.FormatLine(SampleIssues(), "/tmp/dir/paper.docx");
         Assert.That(line, Does.StartWith("[issues] 7 issue(s) found (Format: 3, Structure: 3, Content: 1)."));
-        Assert.That(line, Does.Contain("Body paragraph missing first-line indent (x3)"));
-        Assert.That(line, Does.Contain("Empty paragraph (x2)"));
-        Assert.That(line, Does.Contain("+1 more type(s)"));
+        Assert.That(line, Does.Contain("Top: Duplicate styleId (2 occurrences); Body paragraph missing first-line indent (x3); Empty paragraph (x2); +1 more type(s)."));
         Assert.That(line, Does.Contain("Run `officecli view paper.docx issues` for details."));
     }
 
@@ -63,8 +61,11 @@ public class IssuesSummaryTests
         Assert.That(obj["byType"]!["Content"]!.GetValue<int>(), Is.EqualTo(1));
         var top = obj["top"]!.AsArray();
         Assert.That(top.Count, Is.EqualTo(3));
-        Assert.That(top[0]!["message"]!.GetValue<string>(), Is.EqualTo("Body paragraph missing first-line indent"));
-        Assert.That(top[0]!["count"]!.GetValue<int>(), Is.EqualTo(3));
+        // Severity-first ordering: Error precedes higher-count Warnings
+        Assert.That(top[0]!["message"]!.GetValue<string>(), Is.EqualTo("Duplicate styleId (2 occurrences)"));
+        Assert.That(top[0]!["count"]!.GetValue<int>(), Is.EqualTo(1));
+        Assert.That(top[1]!["message"]!.GetValue<string>(), Is.EqualTo("Body paragraph missing first-line indent"));
+        Assert.That(top[1]!["count"]!.GetValue<int>(), Is.EqualTo(3));
     }
 
     [Test]
